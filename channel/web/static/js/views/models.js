@@ -676,10 +676,6 @@ function renderWebCapability(def, cap, body) {
     const capability = def.id;
     const configured = cap.providers.filter(provider => provider.configured);
     const visible = cap.providers.filter(provider => provider.configured || provider.disabled || provider.custom_account);
-    if (capability === 'fetch') {
-        const represented = new Set(visible.map(provider => provider.vendor || provider.id));
-        visible.push(...cap.providers.filter(provider => !represented.has(provider.vendor || provider.id)));
-    }
     const strategyOptions = [
         { value: 'auto', label: t('models_strategy_auto') },
         { value: 'fixed', label: t('models_search_strategy_fixed') },
@@ -697,8 +693,8 @@ function renderWebCapability(def, cap, body) {
                         ? 'bg-emerald-50 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-400'
                         : 'bg-slate-100 dark:bg-white/5 text-slate-500 dark:text-slate-400'}">
                     ${escapeHtml(localizedLabel(p.label))}${p.anonymous ? ` · ${t('models_search_anonymous_badge')}` : ''}
-                    ${p.vendor === 'tavily' && (p.configured || p.disabled) ? ` · ${escapeHtml(p.options?.[capability === 'fetch' ? 'extract_depth' : 'search_depth'] || 'basic')}` : ''}
-                    ${p.disabled ? ` · ${t('models_web_disabled')}` : !p.configured ? ` · ${t('models_pending_config')}` : ''}
+                    ${p.vendor === 'tavily' ? ` · ${escapeHtml(p.options?.[capability === 'fetch' ? 'extract_depth' : 'search_depth'] || 'basic')}` : ''}
+                    ${p.disabled ? ` · ${t('models_web_disabled')}` : ''}
                 </button>`).join('')}
                 <button type="button" data-web-add class="px-2 py-1 text-xs rounded-md border border-dashed border-slate-300 dark:border-white/20">
                     <i class="fas fa-plus mr-1"></i>${t('models_web_add_account')}
@@ -763,7 +759,7 @@ function openWebAccountEditor(capability, catalog, account) {
             </div>
             <p role="alert" data-web-error class="text-xs text-red-500 mt-2"></p>
             <div class="flex flex-wrap items-center justify-end gap-2 mt-3">
-                ${account && account.id !== 'direct' && (account.configured || account.disabled) ? `<button type="button" data-web-toggle class="${webProviderButtonClass}">
+                ${account && account.id !== 'direct' ? `<button type="button" data-web-toggle class="${webProviderButtonClass}">
                     ${t(account.disabled ? 'models_web_enable' : 'models_web_disable')}</button>` : ''}
                 ${account?.custom_account ? `<button type="button" data-web-delete class="${webProviderButtonClass} text-red-500">${t('models_web_delete')}</button>` : ''}
                 ${clearLegacy ? `<button type="button" data-web-clear class="${webProviderButtonClass} text-red-500">${t('models_clear_credential')}</button>` : ''}
