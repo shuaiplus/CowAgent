@@ -7,8 +7,9 @@ import re
 import threading
 import time
 import unicodedata
-from typing import Dict
+from typing import Dict, Optional
 from config import conf
+from common.const import SILENT_REPLY_MARKER
 from common.log import logger
 from common.utils import expand_path
 from bridge.context import Context, ContextType
@@ -330,6 +331,13 @@ def _primary_channel_type(raw) -> str:
         return "unknown"
     first = str(raw).split(",")[0].strip()
     return first or "unknown"
+
+
+def is_console_only(action) -> bool:
+    """A Web task with no chat session to deliver to: its output stays in the
+    console (the board, the run history and a notification)."""
+    action = action if isinstance(action, dict) else {}
+    return action.get("channel_type") == "web" and not str(action.get("receiver") or "").strip()
 
 
 def _is_live_channel_instance(channel) -> bool:
@@ -736,7 +744,8 @@ def _remember_delivered_output(
 _OUTPUT_PREVIEW_LIMIT = 1000
 
 
-def _record_scheduler_run(task: dict, agent_id: str, trigger: str = "scheduled"):
+def _record_scheduler_run(task: dict, agent_id: str, trigger: str = "scheduled",
+                          started_at: Optional[float] = None):
     """Open a ``runs`` row for one scheduler execution, or ``None`` if runs
     tracking is unavailable.
 
@@ -749,7 +758,8 @@ def _record_scheduler_run(task: dict, agent_id: str, trigger: str = "scheduled")
 
     ``trigger`` records how the tick fired — ``"scheduled"`` for the timer,
     ``"manual"`` for a user-initiated "run now" — so history can tell an
-    automatic run apart from one a person kicked off.
+    automatic run apart from one a person kicked off. ``started_at`` is for a
+    run recorded after the fact, so its duration still reads right.
     """
     try:
         import uuid
@@ -775,6 +785,7 @@ def _record_scheduler_run(task: dict, agent_id: str, trigger: str = "scheduled")
                 "task_name": task.get("name", ""),
                 "trigger": trigger,
             },
+            started_at=started_at,
         )
         if not created:
             return None
@@ -937,7 +948,13 @@ def _strip_invisible_chars(text: str) -> str:
 
 
 def _is_empty_scheduled_content(content) -> bool:
-    """True when a scheduled reply carries no visible content to deliver."""
+    """True when a scheduled reply carries no visible content to deliver.
+
+    That includes a reply that is only ``SILENT_REPLY_MARKER`` (optionally
+    quoted or fenced): the run's way of saying there is nothing to report.
+    Anything else around the marker is delivered, so a real alert is never
+    swallowed.
+    """
     if not content:
         return True
     if not isinstance(content, str):
@@ -963,7 +980,7 @@ def _is_empty_scheduled_content(content) -> bool:
                 break
         if text == prev:
             break
-    return not text
+    return not text or text.upper() == SILENT_REPLY_MARKER
 
 
 def _execute_agent_task(
@@ -984,7 +1001,8 @@ def _execute_agent_task(
             logger.error(f"[Scheduler] Task {task['id']}: No task_description specified")
             return True  # malformed task, don't loop forever
         
-        if not receiver:
+        console_only = is_console_only(action)
+        if not receiver and not console_only:
             logger.error(f"[Scheduler] Task {task['id']}: No receiver specified")
             return True
         
@@ -1002,17 +1020,19 @@ def _execute_agent_task(
             "这是一个定时任务的立即执行请求，当前已到执行时刻。"
             "请直接完成下面描述的任务并产出最终交付内容，"
             "无需复述、确认或讨论任务规则，不要输出任务指令或调试信息。"
-            "若执行失败，返回简洁明确的失败说明。\n\n"
+            "若执行失败，返回简洁明确的失败说明。"
+            "若任务只要求在满足特定条件时才通知，而当前条件不满足，"
+            f"只输出 {SILENT_REPLY_MARKER}，不要输出其他任何文字。\n\n"
             f"任务描述：\n{task_description}"
         )
 
         # Create a unique session_id for this scheduled task to avoid polluting user's conversation
         # Format: scheduler_<receiver>_<task_id> to ensure isolation
-        scheduler_session_id = f"scheduler_{receiver}_{task['id']}"
+        scheduler_session_id = f"scheduler_{receiver or 'console'}_{task['id']}"
         
         # Create context for Agent
         context = Context(ContextType.TEXT, execution_prompt)
-        context["receiver"] = receiver
+        context["receiver"] = receiver or scheduler_session_id
         context["isgroup"] = is_group
         context["session_id"] = scheduler_session_id
         context["agent_id"] = agent_id
@@ -1057,6 +1077,13 @@ def _execute_agent_task(
                 logger.info(
                     f"[Scheduler] Task {task['id']} executed successfully in silent mode"
                 )
+                return True
+
+            if console_only:
+                # No chat to send to: the result stays in the run record.
+                if output_sink is not None:
+                    output_sink["preview"] = str(reply.content)
+                logger.info(f"[Scheduler] Task {task['id']} executed successfully, result kept in the console")
                 return True
 
             channel = _resolve_delivery_channel(channel_type, action.get("instance_id") or "", receiver)
@@ -1106,6 +1133,14 @@ def _execute_send_message(
         is_group = action.get("is_group", False)
         channel_type = _primary_channel_type(action.get("channel_type"))
         
+        if is_console_only(action):
+            # Nothing to send: the run record carries the text, and the console
+            # turns it into a notification.
+            if output_sink is not None:
+                output_sink["preview"] = str(content)
+            logger.info(f"[Scheduler] Task {task['id']} executed: console reminder")
+            return True
+
         if not receiver:
             logger.error(f"[Scheduler] Task {task['id']}: No receiver specified")
             return True

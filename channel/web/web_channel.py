@@ -66,7 +66,7 @@ from channel.web.api.pages import (  # noqa: F401
 )
 from channel.web.api.phone import PHONE_URLS, PhoneAnswerHandler, PhonePollHandler  # noqa: F401
 from channel.web.api.scheduler import (  # noqa: F401
-    SchedulerCreateHandler, SchedulerDeleteHandler, SchedulerHandler,
+    SchedulerCalendarHandler, SchedulerCreateHandler, SchedulerDeleteHandler, SchedulerHandler,
     SchedulerInstancesHandler, SchedulerRecipientsHandler,
     SchedulerRunDeleteHandler, SchedulerRunDetailHandler, SchedulerRunHandler,
     SchedulerRunsHandler, SchedulerToggleHandler, SchedulerUpcomingHandler, SchedulerUpdateHandler,
@@ -84,7 +84,7 @@ from channel.web.api.skills import (  # noqa: F401
     _install_skill_for_agent,
 )
 from channel.web.api.tasks import (  # noqa: F401
-    ApprovalDecideHandler, ApprovalsHandler, TaskActionHandler, TaskDetailHandler,
+    ApprovalDecideHandler, ApprovalsHandler, TaskActionHandler, TaskDetailHandler, TaskInboxHandler,
     TaskPageHandler, TaskSettingsHandler, TaskSummaryHandler, TaskTargetsHandler, TasksHandler,
 )
 from channel.web.api.themes import (  # noqa: F401
@@ -192,6 +192,7 @@ URLS = (
     '/api/scheduler/runs/delete', 'SchedulerRunDeleteHandler',
     '/api/scheduler/runs', 'SchedulerRunsHandler',
     '/api/scheduler/upcoming', 'SchedulerUpcomingHandler',
+    '/api/scheduler/calendar', 'SchedulerCalendarHandler',
     '/api/scheduler/run', 'SchedulerRunHandler',
     '/api/scheduler/toggle', 'SchedulerToggleHandler',
     '/api/scheduler/update', 'SchedulerUpdateHandler',
@@ -202,9 +203,10 @@ URLS = (
     '/api/tasks', 'TasksHandler',
     '/api/tasks/settings', 'TaskSettingsHandler',
     '/api/tasks/summary', 'TaskSummaryHandler',
+    '/api/tasks/inbox', 'TaskInboxHandler',
     '/api/tasks/targets', 'TaskTargetsHandler',
     '/api/tasks/(\\d+)', 'TaskDetailHandler',
-    '/api/tasks/(\\d+)/(cancel|retry|delete|reply|update)', 'TaskActionHandler',
+    '/api/tasks/(\\d+)/(cancel|retry|delete|reply|update|read)', 'TaskActionHandler',
     '/api/approvals', 'ApprovalsHandler',
     '/api/approvals/(\\d+)/decide', 'ApprovalDecideHandler',
     '/api/agents', 'AgentsHandler',

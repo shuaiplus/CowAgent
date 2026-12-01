@@ -652,6 +652,9 @@ function startSSE(requestId, loadingEl, timestamp, replayItems, resume) {
                         if (outputSection) outputSection.remove();
                     }
                     if (isError) toolEl.classList.add('tool-failed');
+                    if (!isError && item.tool === 'task' && item.display && typeof appendTaskCard === 'function') {
+                        appendTaskCard(mediaEl, item.display);
+                    }
                     // A permission refusal is not an ordinary failure: surface a
                     // one-click way to raise this session's permission instead of
                     // leaving the user to decode the model's error text.
@@ -1081,6 +1084,7 @@ function startPolling() {
                     const welcomeScreen = document.getElementById('welcome-screen');
                     if (welcomeScreen) welcomeScreen.remove();
                     addBotMessage(data.content, new Date(data.timestamp * 1000), rid);
+                    if (typeof linkTaskPushBubbles === 'function') linkTaskPushBubbles();
                     scrollChatToBottom();
                     markSessionUnread(sessionId, activeAgentId);
                     // Scheduler executions are notified by the global runs poll

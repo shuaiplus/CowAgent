@@ -11,6 +11,10 @@ let boardDetailStream = null;
 let boardDetailPollTimer = null;
 let boardDetailSending = false;
 let boardDetailRounds = 0;
+// The follow-up just sent, until the transcript has it: a scheduled task's
+// round stores its message only with the first step, after the run took it
+// off the task, so neither source shows it in between.
+let boardDetailSentReply = null;
 // Traces the user unfolded stay unfolded when the page redraws.
 const boardDetailOpenTraces = new Set();
 
@@ -61,15 +65,24 @@ function boardTaskAgent(task) {
 
 // Every way into a task (a board card, the inbox, a link in a chat) lands on
 // its page, so Back returns to wherever the user was.
-function openBoardDetail(taskId) {
+// The Tasks tab Back leads to; the board unless the opener names another.
+let taskPageReturnTab = '';
+
+function openBoardDetail(taskId, returnTab) {
     if (!taskId) return;
     if (typeof boardHistoryIsOpen === 'function' && boardHistoryIsOpen()) closeBoardModal('board-history-modal-overlay');
+    taskPageReturnTab = returnTab || '';
     navigateTo('task', String(taskId));
 }
 
 // Called by navigateTo for /task/<id>.
 function showTaskPage(taskId) {
     if (!taskId) { navigateTo('tasks'); return; }
+    const backLabel = document.querySelector('#task-page-back [data-i18n]');
+    if (backLabel) {
+        backLabel.dataset.i18n = { tasks: 'task_page_back_schedules', records: 'task_page_back_records' }[taskPageReturnTab] || 'task_page_back';
+        backLabel.textContent = t(backLabel.dataset.i18n);
+    }
     if (boardDetailTask && boardDetailTask.id === taskId) { refreshBoardDetail(taskId); return; }
     stopBoardDetailLive();
     boardDetailTask = null;
@@ -85,6 +98,7 @@ function showTaskPage(taskId) {
     boardDetailEl('composer').classList.add('hidden');
     boardDetailEl('actions').classList.add('hidden');
     document.getElementById('task-page-scroll').scrollTop = 0;
+    closeTaskFilePreview();
     const rosterReady = (typeof agentCatalog !== 'undefined' && agentCatalog.length) ? Promise.resolve() : loadAgentCatalog();
     Promise.resolve(rosterReady).catch(() => {}).then(() => refreshBoardDetail(taskId));
 }
@@ -93,10 +107,65 @@ function leaveTaskPage() {
     stopBoardDetailLive();
     boardDetailLoad += 1;
     boardDetailTask = null;
+    closeTaskFilePreview();
+}
+
+// ---- File preview: the chat's workspace panel lives in the chat view, so the
+// task page opens its files in a pane of its own, with the same viewers.
+
+let taskFilePreviewToken = 0;
+let taskFilePreviewMeta = null;
+
+async function openTaskFilePreview(target) {
+    const token = ++taskFilePreviewToken;
+    const pane = document.getElementById('task-file-preview');
+    const body = document.getElementById('task-file-body');
+    if (!pane || !body) return;
+    body.querySelectorAll('video, audio').forEach(m => { try { m.pause(); } catch (_) {} });
+    const stage = document.createElement('div');
+    stage.className = 'art-preview-stage';
+    stage.innerHTML = '<div class="workspace-empty"><i class="fas fa-spinner fa-spin"></i></div>';
+    body.replaceChildren(stage);
+    pane.classList.remove('hidden');
+    pane.setAttribute('aria-hidden', 'false');
+    let meta = null;
+    try {
+        meta = await wsResolveMeta(typeof target === 'string' ? { path: target } : target);
+    } catch (_) { /* reported below */ }
+    if (token !== taskFilePreviewToken) return;
+    taskFilePreviewMeta = meta;
+    const name = meta ? (meta.file_name || meta.name || '') : (typeof target === 'string' ? target.split(/[\\/]/).pop() : '');
+    document.getElementById('task-file-name').textContent = name;
+    const pathEl = document.getElementById('task-file-path');
+    const relPath = meta ? (meta.rel_path || meta.path || '') : '';
+    pathEl.textContent = relPath === name ? '' : relPath;
+    pathEl.title = meta ? (meta.abs_path || '') : '';
+    ['task-file-external', 'task-file-download'].forEach(id => document.getElementById(id).classList.toggle('hidden', !meta));
+    if (!meta || meta.is_dir) {
+        stage.innerHTML = `<div class="workspace-empty"><i class="fas fa-file-circle-xmark"></i><span>${escapeHtml(t('artifacts_missing'))}</span></div>`;
+        return;
+    }
+    Promise.resolve(wsRenderPreview(meta, stage)).catch(() => {
+        if (token === taskFilePreviewToken) {
+            stage.innerHTML = `<div class="workspace-empty"><i class="fas fa-triangle-exclamation"></i><span>${escapeHtml(t('ws_preview_failed'))}</span></div>`;
+        }
+    });
+}
+
+function closeTaskFilePreview() {
+    const pane = document.getElementById('task-file-preview');
+    if (!pane || pane.classList.contains('hidden')) return;
+    taskFilePreviewToken += 1;
+    taskFilePreviewMeta = null;
+    pane.classList.add('hidden');
+    pane.setAttribute('aria-hidden', 'true');
+    document.getElementById('task-file-body').innerHTML = '';
 }
 
 function leaveTaskPageToBoard() {
-    navigateTo('tasks', taskFeatureEnabled ? 'board' : undefined);
+    const tab = taskPageReturnTab || (taskFeatureEnabled ? 'board' : undefined);
+    taskPageReturnTab = '';
+    navigateTo('tasks', tab);
 }
 
 // A task linked from a chat (its result, or the step that started it).
@@ -120,6 +189,7 @@ function refreshBoardDetail(taskId) {
         const task = data.task;
         const approvals = data.approvals || [];
         boardDetailTask = task;
+        if (typeof markTaskResultRead === 'function') markTaskResultRead(task);
         renderBoardDetailHead(task);
         renderBoardDetailPost(task);
         renderBoardDetailSide(task);
@@ -231,8 +301,12 @@ function loadBoardTranscript(task, approvals, load) {
         const pendingText = boardUserText(task.pending_display);
         // History and pending_display can briefly both carry the same follow-up
         // when a round takes it; show it once.
+        let sent = boardDetailSentReply && boardDetailSentReply.taskId === task.id ? boardDetailSentReply : null;
+        if (sent && lastUserText.includes(sent.text)) sent = boardDetailSentReply = null;
         if (pendingText && pendingText !== lastShownUser && pendingText !== lastUserText) {
             chat.appendChild(boardUserItem(pendingText, new Date(), true));
+        } else if (sent) {
+            chat.appendChild(boardUserItem(sent.text, sent.at));
         }
         if (task.status === 'done' && lastReply) markBoardResult(lastReply);
         renderBoardActivityTail(task, !!active);
@@ -822,15 +896,16 @@ function renderBoardDetailSettings(task) {
     if (!box) return;
     const taskId = task.id;
     const showTarget = task.source !== 'schedule';
+    const tip = key => `<span class="cfg-tip" data-tip-float data-tip-wrap data-tooltip="${escapeHtml(t(key))}"><i class="fas fa-circle-question"></i></span>`;
     box.innerHTML = `
         ${showTarget ? `<div class="bd-section">
-            <div class="bd-section-head">${escapeHtml(t('board_field_target'))}<span class="bd-saved" id="bd-target-saved"></span><span class="grow"></span>
+            <div class="bd-section-head">${escapeHtml(t('board_field_target'))}${tip('board_target_tip')}<span class="bd-saved" id="bd-target-saved"></span><span class="grow"></span>
                 <button class="bd-icon-btn" id="bd-target-refresh" title="${escapeHtml(t('board_target_refresh'))}"><i class="fas fa-rotate-right"></i></button>
             </div>
             <div id="bd-target"></div>
         </div>` : ''}
         <div class="bd-section">
-            <div class="bd-section-head">${escapeHtml(t('board_field_checkpoints'))}<span class="bd-saved" id="bd-ckpt-saved"></span></div>
+            <div class="bd-section-head">${escapeHtml(t('board_field_checkpoints'))}${tip('board_checkpoints_tip')}<span class="bd-saved" id="bd-ckpt-saved"></span></div>
             <div id="bd-checkpoints"></div>
         </div>`;
     const save = (changes, savedId) => {
@@ -906,6 +981,7 @@ function sendBoardDetailReply() {
             scrollBoardDetailToEnd(true);
             return;
         }
+        boardDetailSentReply = { taskId: task.id, text: boardUserText(message), at: new Date() };
         boardDetailTask = null;
         refreshBoardDetail(task.id).then(() => scrollBoardDetailToEnd(true));
         loadTaskBoard();
@@ -932,6 +1008,20 @@ function autoGrowBoardDetailInput() {
     boardDetailEl('retry').addEventListener('click', () => boardTaskAction('retry'));
     boardDetailEl('delete').addEventListener('click', () => boardTaskAction('delete'));
     document.getElementById('task-page-back').addEventListener('click', leaveTaskPageToBoard);
+
+    document.getElementById('task-file-close').addEventListener('click', closeTaskFilePreview);
+    document.getElementById('task-file-external').addEventListener('click', () => {
+        const meta = taskFilePreviewMeta;
+        if (meta) window.open(meta.preview_url || meta.raw_url, '_blank', 'noopener');
+    });
+    document.getElementById('task-file-download').addEventListener('click', () => {
+        const meta = taskFilePreviewMeta;
+        if (meta && meta.raw_url) wsTriggerDownload(meta.raw_url, meta.file_name || meta.name);
+    });
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && currentView === 'task' && !e.defaultPrevented
+            && !document.querySelector('.fixed.inset-0:not(.hidden)')) closeTaskFilePreview();
+    });
 
     const input = boardDetailEl('input');
     let composing = false;

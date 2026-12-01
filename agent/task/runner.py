@@ -216,13 +216,16 @@ def _build_prompt(task: dict) -> str:
     if task.get("run_count", 1) > 1 and pending:
         return pending
     if task.get("source") == st.SOURCE_SCHEDULE:
-        # Same directive the scheduler uses: a stored description often reads
-        # like a rule ("every day at 8 send ...") rather than a job to do now.
+        # The scheduler's directive, as a stored description often reads like a
+        # rule ("every day at 8 send ...") rather than a job to do now, plus how
+        # to stop for the user's approval.
         brief = (
             "这是一个定时任务的立即执行请求，当前已到执行时刻。"
             "请直接完成下面描述的任务并产出最终交付内容，"
             "无需复述、确认或讨论任务规则，不要输出任务指令或调试信息。"
             "若执行失败，返回简洁明确的失败说明。"
+            "若任务描述要求某一步先征得用户同意，到那一步时调用 request_approval 请用户确认，然后结束本轮；"
+            "请用户确认只能用 request_approval，不要通过发消息、邮件、命令行工具或其他机器人联系用户、等待回复。"
         )
         parts = [brief, f"任务描述：\n{task.get('prompt') or ''}"]
         if pending:
@@ -414,7 +417,8 @@ def _record_schedule_run(task: dict, status: str, error: str = "", output: str =
 
     sched_task = sched_task or _schedule_of(task)
     trigger = (task.get("origin") or {}).get("trigger") or "scheduled"
-    run = sched._record_scheduler_run(sched_task, task.get("agent_id") or "", trigger=trigger)
+    run = sched._record_scheduler_run(sched_task, task.get("agent_id") or "", trigger=trigger,
+                                      started_at=task.get("started_at") or task.get("created_at"))
     if run is None:
         return ""
     run_store, run_id = run
@@ -439,13 +443,16 @@ def _deliver_scheduled(task: dict, result: str, reply=None) -> None:
 
     origin = task.get("origin") or {}
     sched_task = _schedule_of(task)
+    # No chat to send to: the result is read on the board and in the run history.
+    kept = sched.is_console_only(sched_task.get("action"))
     delivered = False
-    if result and not origin.get("silent"):
+    if result and not origin.get("silent") and not kept:
         delivered = send_to_origin(origin, reply) if reply is not None else send_text_to_origin(origin, result)
+    ok = delivered or kept or not result or origin.get("silent")
     run_id = _record_schedule_run(
-        task, status="done" if delivered or not result or origin.get("silent") else "error",
-        error="" if delivered or not result or origin.get("silent") else "delivery failed",
-        output=result if delivered else "", sched_task=sched_task,
+        task, status="done" if ok else "error",
+        error="" if ok else "delivery failed",
+        output=result if delivered or kept else "", sched_task=sched_task,
     )
     if delivered:
         sched._remember_delivered_output(
@@ -667,7 +674,7 @@ def handoff_scheduled_task(sched_task: dict, agent_id: str, trigger: str = "sche
         return True
     origin = origin_from_scheduled_action(action, agent_id)
     origin["trigger"] = trigger
-    receiver = action.get("receiver") or ""
+    receiver = action.get("receiver") or "console"
     create_task(
         session_id=f"scheduler_{receiver}_{sched_task.get('id')}",
         title=sched_task.get("name") or description[:40],

@@ -34,7 +34,6 @@ def test_feature_is_off_unless_set_to_true():
         with patch("config.conf", return_value=raw):
             assert settings.is_enabled() is on
             assert settings.task_settings()["enabled"] is on
-            assert settings.chat_create_enabled() is on
 
 
 def test_task_tools_are_not_registered_without_the_feature():
@@ -56,6 +55,8 @@ def test_task_tools_are_not_registered_without_the_feature():
     ("TaskTargetsHandler", "GET", ()),
     ("TaskSettingsHandler", "GET", ()),
     ("TaskSummaryHandler", "GET", ()),
+    ("TaskInboxHandler", "GET", ()),
+    ("TaskInboxHandler", "POST", ()),
     ("TaskDetailHandler", "GET", ("1",)),
     ("TaskActionHandler", "POST", ("1", "cancel")),
     ("ApprovalsHandler", "GET", ()),

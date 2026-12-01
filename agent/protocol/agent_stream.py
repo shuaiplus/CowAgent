@@ -21,6 +21,8 @@ from agent.protocol.message_utils import (
     find_first_user_text_block,
 )
 from agent.tools.base_tool import BaseTool, ToolResult, is_tool_available, renders_own_cards
+from agent.tools.utils.credentials import redact_secrets
+from common.const import SILENT_REPLY_MARKER
 from common.log import logger
 from common.i18n import t as _t
 
@@ -146,6 +148,14 @@ _IMAGE_ATTACHED = (
 _IMAGE_NOT_ATTACHED = "(The images referenced above are not attached to this request; use the vision tool if you need to view them.)"
 
 
+def _ui_language() -> str:
+    try:
+        from common import i18n
+        return i18n.get_language()
+    except Exception:
+        return "zh"
+
+
 def _user_text(content) -> str:
     """Text of a user message, skipping tool results."""
     if isinstance(content, str):
@@ -156,6 +166,18 @@ def _user_text(content) -> str:
         b.get("text", "") for b in content
         if isinstance(b, dict) and b.get("type") == "text"
     )
+
+
+def _is_silent_reply(msg) -> bool:
+    """An assistant message with no visible text and no tool call (at most thinking)."""
+    if not isinstance(msg, dict) or msg.get("role") != "assistant":
+        return False
+    content = msg.get("content")
+    if isinstance(content, list) and any(
+        isinstance(b, dict) and b.get("type") == "tool_use" for b in content
+    ):
+        return False
+    return not _user_text(content).strip()
 
 
 def _is_context_overflow(error_str_lower: str) -> bool:
@@ -527,13 +549,15 @@ class AgentStreamExecutor:
         """Prompt that asks a silent model for its final answer.
 
         When silence is a valid outcome the model has to be told so, or it
-        writes filler text just to satisfy the request.
+        writes filler text just to satisfy the request. It is given a fixed
+        marker to answer with, since free-form "nothing to report" text can't be
+        told apart from a short real message.
         """
         if self.allow_empty_response:
             return (
                 "请说明刚才工具执行的结果。如果本次无需向用户发送任何内容"
                 "（例如任务只要求在满足特定条件时才通知，而当前条件不满足），"
-                "直接返回空即可，不要输出任何文字。"
+                f"只输出 {SILENT_REPLY_MARKER}，不要输出其他任何文字。"
             )
         return "请向用户说明刚才工具执行的结果或回答用户的问题。"
 
@@ -1081,6 +1105,23 @@ class AgentStreamExecutor:
             return
         self.messages[:] = [msg for msg in self.messages if msg is not hint]
 
+    def _drop_superseded_reply(self, reply) -> None:
+        """Remove an empty reply that another assistant message now directly follows.
+
+        Claude merges adjacent assistant messages, and rejects the merge once
+        it becomes the latest one when the empty reply held signed thinking:
+        that thinking no longer matches the response it came from. The empty
+        reply showed the user nothing, so nothing is lost.
+        """
+        if reply is None:
+            return
+        for idx, msg in enumerate(self.messages):
+            if msg is reply:
+                following = self.messages[idx + 1] if idx + 1 < len(self.messages) else None
+                if isinstance(following, dict) and following.get("role") == "assistant":
+                    del self.messages[idx]
+                return
+
     def run_stream(self, user_message: str) -> str:
         """
         Execute streaming reasoning loop
@@ -1245,6 +1286,7 @@ class AgentStreamExecutor:
                                     "text": self._explicit_response_prompt()
                                 }]
                             }
+                            silent_reply = self.messages[-1] if self.messages and _is_silent_reply(self.messages[-1]) else None
                             self.messages.append(prompt_msg)
 
                             # The prompt must never reach persisted history, even
@@ -1255,6 +1297,7 @@ class AgentStreamExecutor:
                             finally:
                                 self.messages[:] = [m for m in self.messages if m is not prompt_msg]
                                 logger.debug("[Agent] Removed injected explicit-response prompt from message history")
+                                self._drop_superseded_reply(silent_reply)
                             final_response = assistant_msg
                             
                             # If LLM responded with tool_calls instead of text, fall through
@@ -1399,6 +1442,7 @@ class AgentStreamExecutor:
                             result_str = json.dumps(result_data, ensure_ascii=False)
                         else:
                             result_str = str(result_data)
+                        result_str = redact_secrets(result_str[:1000])
                         logger.info(f"  {status_emoji} {tool_call['name']} ({result.get('execution_time', 0):.2f}s): {result_str[:200]}{'...' if len(result_str) > 200 else ''}")
 
                         # Build tool result block (Claude format)
@@ -1418,6 +1462,8 @@ class AgentStreamExecutor:
                             # Fallback to full JSON
                             result_content = json.dumps(result, ensure_ascii=False)
 
+                        result_content = redact_secrets(result_content)
+
                         # Truncate excessively large tool results for the current turn
                         # Historical turns will be further truncated in _trim_messages()
                         MAX_CURRENT_TURN_RESULT_CHARS = 50000
@@ -1426,6 +1472,8 @@ class AgentStreamExecutor:
                             result_content = result_content[:MAX_CURRENT_TURN_RESULT_CHARS] + \
                                 f"\n\n[Output truncated: {truncated_len} chars total, showing first {MAX_CURRENT_TURN_RESULT_CHARS} chars]"
                             logger.info(f"📎 Truncated tool result for '{tool_call['name']}': {truncated_len} -> {MAX_CURRENT_TURN_RESULT_CHARS} chars")
+
+                        result_content = self._mark_external_content(tool_call["name"], result_content)
 
                         tool_result_block = {
                             "type": "tool_result",
@@ -2821,6 +2869,26 @@ class AgentStreamExecutor:
             self.agent._estimate_message_tokens(msg) 
             for msg in turn['messages']
         )
+
+    def _mark_external_content(self, tool_name: str, content: str) -> str:
+        """Wrap a third-party tool result as data when the user turned that on.
+
+        Only what the model reads changes; events and the client's view keep
+        the raw result. A broken check leaves the content as it was.
+        """
+        try:
+            from agent.security import external_content
+
+            if external_content.should_mark((self.tools or {}).get(tool_name)):
+                run_msg = getattr(self, "run_user_message", None) or {}
+                return external_content.wrap(
+                    content, tool_name,
+                    request=_user_text(run_msg.get("content")),
+                    language=_ui_language(),
+                )
+        except Exception as e:
+            logger.warning(f"[Security] External content marking skipped for {tool_name}: {e}")
+        return content
 
     def _truncate_historical_tool_results(self):
         """
