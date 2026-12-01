@@ -17,10 +17,14 @@ export default function WebProviderCard({ capability, state, onChanged }: {
   const [editor, setEditor] = useState<'new' | SearchProviderMeta | null>(null)
   const [saving, setSaving] = useState(false)
   const [status, setStatus] = useState('')
+  const fetch = capability === 'fetch'
   const configured = state.providers.filter(provider => provider.configured)
   const visible = state.providers.filter(provider => provider.configured || provider.disabled || provider.custom_account)
+  if (fetch) {
+    const represented = new Set(visible.map(provider => provider.vendor || provider.id))
+    visible.push(...state.providers.filter(provider => !represented.has(provider.vendor || provider.id)))
+  }
   const selected = configured.some(provider => provider.id === pinned) ? pinned : configured[0]?.id || ''
-  const fetch = capability === 'fetch'
 
   useEffect(() => {
     setStrategy(state.strategy || 'auto')
@@ -71,8 +75,9 @@ export default function WebProviderCard({ capability, state, onChanged }: {
               {p.configured && <Check size={12} className="inline mr-1" />}
               {localizedLabel(p.label)}
               {p.anonymous && ` · ${t('models_search_anonymous_badge')}`}
-              {p.vendor === 'tavily' && ` · ${p.options?.[fetch ? 'extract_depth' : 'search_depth'] || 'basic'}`}
+              {p.vendor === 'tavily' && (p.configured || p.disabled) && ` · ${p.options?.[fetch ? 'extract_depth' : 'search_depth'] || 'basic'}`}
               {p.disabled && ` · ${t('models_web_disabled')}`}
+              {!p.configured && !p.disabled && ` · ${t('models_web_pending')}`}
             </button>
           ))}
           <button type="button" onClick={() => setEditor('new')}
@@ -170,7 +175,7 @@ function AccountForm({ capability, catalog, provider, account, write, onClose, o
     <Modal open title={account ? localizedLabel(account.label) : t('models_web_add_account')}
       onClose={() => { if (!busy) onClose() }} footer={
       <>
-        {account && account.id !== 'direct' && (
+        {account && account.id !== 'direct' && (account.configured || account.disabled) && (
           <Btn variant="ghost" disabled={busy} onClick={() => saveAction({
             action: 'set_web_account_enabled', capability, id: account.id, enabled: !!account.disabled,
           })}>{t(account.disabled ? 'models_web_enable' : 'models_web_disable')}</Btn>
@@ -219,11 +224,13 @@ function AccountForm({ capability, catalog, provider, account, write, onClose, o
             <Field key={field.key} label={label}>
               {field.type === 'select' || field.type === 'boolean' ? (
                 <Dropdown value={value} onChange={update} options={[
-                  { value: '', label: t('models_web_default') },
+                  { value: '', label: localizedLabel(field.choice_labels?.['']) || t('models_web_default') },
                   ...(field.type === 'boolean' ? [
                     { value: 'true', label: t('models_web_enable') },
                     { value: 'false', label: t('models_web_disable') },
-                  ] : (field.choices || []).map(choice => ({ value: choice, label: choice }))),
+                  ] : (field.choices || []).map(choice => ({
+                    value: choice, label: localizedLabel(field.choice_labels?.[choice]) || choice,
+                  }))),
                 ]} />
               ) : (
                 <TextInput aria-label={label} type={field.type === 'integer' ? 'number' : 'text'}

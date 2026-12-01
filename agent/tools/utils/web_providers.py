@@ -10,10 +10,12 @@ BASE_URL_PROVIDERS = ("deepseek", "qianfan", "zhipu", "cowagent", "linkai")
 ACCOUNT_ID = re.compile(r"account:[a-z0-9-]+")
 
 
-def _field(key, zh, en, kind="text", *, choices=(), minimum=None, maximum=None):
+def _field(key, zh, en, kind="text", *, choices=(), choice_labels=None, minimum=None, maximum=None):
     field = {"key": key, "label": {"zh": zh, "en": en}, "type": kind}
     if choices:
         field["choices"] = choices
+    if choice_labels:
+        field["choice_labels"] = choice_labels
     if minimum is not None:
         field.update(min=minimum, max=maximum)
     return field
@@ -32,6 +34,7 @@ _GOOGLE_LOCALE = (
     _field("hl", "界面语言代码", "Interface language code"),
     _field("location", "搜索地理位置", "Search location"),
 )
+_TAVILY_SEARCH_DEPTHS = {"basic": 1, "advanced": 2, "fast": 1, "ultra-fast": 1}
 
 SEARCH_FIELDS = {
     "deepseek": (_FRESHNESS, _SUMMARY, _field("need_content", "附带网页正文", "Include page content", "boolean")),
@@ -58,12 +61,20 @@ SEARCH_FIELDS = {
         _field("device", "设备类型", "Device type", "select", choices=("desktop", "mobile")),
     ),
     "tavily": (
-        _field("search_depth", "搜索深度（advanced 消耗 2 积分）", "Search depth (advanced uses 2 credits)",
-               "select", choices=("basic", "advanced", "fast", "ultra-fast")),
+        _field("search_depth", "搜索深度", "Search depth", "select", choices=tuple(_TAVILY_SEARCH_DEPTHS),
+               choice_labels={
+                   depth: {
+                       "zh": f"{depth}（{credits} 积分）",
+                       "zh-Hant": f"{depth}（{credits} 點）",
+                       "en": f"{depth} ({credits} {'credit' if credits == 1 else 'credits'})",
+                   }
+                   for depth, credits in _TAVILY_SEARCH_DEPTHS.items()
+               }),
         _field("topic", "搜索主题", "Topic", "select", choices=("general", "news", "finance")),
         _field("time_range", "时间范围", "Time range", "select", choices=("day", "week", "month", "year")),
         *_DOMAINS,
-        _field("include_answer", "生成答案", "Generate an answer", "select", choices=("basic", "advanced")),
+        _field("include_answer", "生成答案", "Generate an answer", "select", choices=("basic", "advanced"),
+               choice_labels={"": {"zh": "无", "zh-Hant": "無", "en": "None"}}),
         _field("include_raw_content", "附带网页正文", "Include page content", "select", choices=("markdown", "text")),
     ),
     "firecrawl": (

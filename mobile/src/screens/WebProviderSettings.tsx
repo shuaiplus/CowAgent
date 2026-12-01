@@ -30,11 +30,15 @@ export function WebProviderSettings({capability, state, onChanged, onBack}: {
   const [savingStrategy, setSavingStrategy] = useState(false);
   const [pickingVendor, setPickingVendor] = useState(false);
   const [editor, setEditor] = useState<{provider: WebProviderTemplate; account?: SearchProviderMeta} | null>(null);
+  const fetch = capability === 'fetch';
   const configured = state.providers.filter(p => p.configured);
   const visible = state.providers.filter(p => p.configured || p.disabled || p.custom_account);
+  if (fetch) {
+    const represented = new Set(visible.map(p => p.vendor || p.id));
+    visible.push(...state.providers.filter(p => !represented.has(p.vendor || p.id)));
+  }
   const current = state.providers.find(p => p.id === state.current_provider);
   const fixed = state.strategy === 'fixed';
-  const fetch = capability === 'fetch';
   const catalog = state.catalog || [];
 
   const saveStrategy = async (strategy: 'auto' | 'fixed', provider?: string) => {
@@ -87,7 +91,7 @@ export function WebProviderSettings({capability, state, onChanged, onBack}: {
           {visible.map((p, index) => (
             <InfoRow key={p.id} first={index === 0} title={labelText(p.label, p.id)}
               hint={p.anonymous ? tr('settings_anonymous_mode') : [
-                p.vendor === 'tavily' ? p.options?.[fetch ? 'extract_depth' : 'search_depth'] || 'basic' : '',
+                p.vendor === 'tavily' && (p.configured || p.disabled) ? p.options?.[fetch ? 'extract_depth' : 'search_depth'] || 'basic' : '',
                 p.url_masked || (p.api_key_masked ? compactMask(p.api_key_masked) : ''),
               ].filter(Boolean).join(' · ')}
               right={<StatusTag label={tr(p.disabled ? 'settings_web_disabled' : p.configured ? 'settings_configured' : 'common_not_configured')} on={p.configured} />}
@@ -202,10 +206,12 @@ function WebAccountSheet({capability, provider, account, onClose, onChanged}: {
                 placeholder={field.type === 'list' ? 'example.com, example.org' : undefined} />;
             }
             const choices = [
-              {value: '', label: tr('settings_web_default')},
+              {value: '', label: labelText(field.choice_labels?.[''], tr('settings_web_default'))},
               ...(field.type === 'boolean'
                 ? [{value: 'true', label: tr('settings_web_enable')}, {value: 'false', label: tr('settings_web_disable')}]
-                : (field.choices || []).map(choice => ({value: choice, label: choice}))),
+                : (field.choices || []).map(choice => ({
+                  value: choice, label: labelText(field.choice_labels?.[choice], choice),
+                }))),
             ];
             return <View key={field.key} style={[styles.choices, index !== 0 && styles.divider]}>
               <Text style={styles.fieldLabel}>{label}</Text>
@@ -220,7 +226,7 @@ function WebAccountSheet({capability, provider, account, onClose, onChanged}: {
         <View style={styles.actions}>
           <ActionButton label={tr('common_save')} tone="primary" loading={busy}
             disabled={!!keyMissing || !!urlMissing} onPress={save} />
-          {account && account.id !== 'direct' && <ActionButton
+          {account && account.id !== 'direct' && (account.configured || account.disabled) && <ActionButton
             label={tr(account.disabled ? 'settings_web_enable' : 'settings_web_disable')} disabled={busy}
             onPress={() => write({action: 'set_web_account_enabled', id: account.id, enabled: !!account.disabled})} />}
           {account?.custom_account && <ActionButton

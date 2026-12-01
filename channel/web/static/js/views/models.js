@@ -650,14 +650,22 @@ async function writeWebProvider(payload) {
     }
 }
 
-const webProviderInputClass = 'w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-white/10 bg-panel text-sm';
+const webProviderInputClass = 'w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-600 bg-slate-50 dark:bg-white/5 text-sm text-slate-800 dark:text-slate-100 focus:outline-none focus:border-primary-500 transition-colors';
 const webProviderSaveClass = 'px-4 py-2 rounded-lg bg-primary-500 hover:bg-primary-600 text-white text-sm font-medium disabled:opacity-50';
 const webProviderButtonClass = 'px-3 py-1.5 rounded-lg text-sm hover:bg-slate-100 dark:hover:bg-white/5 disabled:opacity-50';
 const webProviderAttribute = value => escapeHtml(value).replace(/"/g, '&quot;');
 
-function webSelect(name, options) {
-    return `<select name="${name}" class="${webProviderInputClass}">${options.map(({ value, label }) =>
-        `<option value="${webProviderAttribute(value)}">${escapeHtml(label)}</option>`).join('')}</select>`;
+function webDropdown(name, label) {
+    return `<div>
+        <label class="block text-sm font-medium text-slate-600 dark:text-slate-400 mb-1.5">${escapeHtml(label)}</label>
+        <div data-web-dropdown="${webProviderAttribute(name)}" class="cfg-dropdown" tabindex="0" aria-label="${webProviderAttribute(label)}">
+            <div class="cfg-dropdown-selected">
+                <span class="cfg-dropdown-text">--</span>
+                <i class="fas fa-chevron-down cfg-dropdown-arrow"></i>
+            </div>
+            <div class="cfg-dropdown-menu"></div>
+        </div>
+    </div>`;
 }
 
 function webField(label, control) {
@@ -668,15 +676,19 @@ function renderWebCapability(def, cap, body) {
     const capability = def.id;
     const configured = cap.providers.filter(provider => provider.configured);
     const visible = cap.providers.filter(provider => provider.configured || provider.disabled || provider.custom_account);
+    if (capability === 'fetch') {
+        const represented = new Set(visible.map(provider => provider.vendor || provider.id));
+        visible.push(...cap.providers.filter(provider => !represented.has(provider.vendor || provider.id)));
+    }
     const strategyOptions = [
         { value: 'auto', label: t('models_strategy_auto') },
         { value: 'fixed', label: t('models_search_strategy_fixed') },
     ];
     body.innerHTML = `
         <form class="space-y-4">
-            ${webField(t('models_search_strategy_label'), webSelect('strategy', strategyOptions))}
+            ${webDropdown('strategy', t('models_search_strategy_label'))}
             <div data-web-provider>
-                ${webField(t('models_provider'), webSelect('provider', configured.map(p => ({ value: p.id, label: localizedLabel(p.label) }))))}
+                ${webDropdown('provider', t('models_provider'))}
             </div>
             <p data-web-hint class="text-xs text-slate-500 dark:text-slate-400"></p>
             <div class="flex flex-wrap items-center gap-2">
@@ -685,8 +697,8 @@ function renderWebCapability(def, cap, body) {
                         ? 'bg-emerald-50 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-400'
                         : 'bg-slate-100 dark:bg-white/5 text-slate-500 dark:text-slate-400'}">
                     ${escapeHtml(localizedLabel(p.label))}${p.anonymous ? ` · ${t('models_search_anonymous_badge')}` : ''}
-                    ${p.vendor === 'tavily' ? ` · ${escapeHtml(p.options?.[capability === 'fetch' ? 'extract_depth' : 'search_depth'] || 'basic')}` : ''}
-                    ${p.disabled ? ` · ${t('models_web_disabled')}` : ''}
+                    ${p.vendor === 'tavily' && (p.configured || p.disabled) ? ` · ${escapeHtml(p.options?.[capability === 'fetch' ? 'extract_depth' : 'search_depth'] || 'basic')}` : ''}
+                    ${p.disabled ? ` · ${t('models_web_disabled')}` : !p.configured ? ` · ${t('models_pending_config')}` : ''}
                 </button>`).join('')}
                 <button type="button" data-web-add class="px-2 py-1 text-xs rounded-md border border-dashed border-slate-300 dark:border-white/20">
                     <i class="fas fa-plus mr-1"></i>${t('models_web_add_account')}
@@ -698,28 +710,30 @@ function renderWebCapability(def, cap, body) {
             </div>
         </form>`;
     const form = body.querySelector('form');
-    const { strategy, provider } = form.elements;
+    const strategy = form.querySelector('[data-web-dropdown="strategy"]');
+    const provider = form.querySelector('[data-web-dropdown="provider"]');
     const submit = form.querySelector('[type="submit"]');
     const status = form.querySelector('[data-web-status]');
-    strategy.value = cap.strategy;
-    provider.value = cap.fixed_provider || cap.current_provider;
-    if (!provider.value && configured.length) provider.value = configured[0].id;
     const updateStrategy = () => {
-        const fixed = strategy.value === 'fixed';
+        const fixed = getDropdownValue(strategy) === 'fixed';
         form.querySelector('[data-web-provider]').classList.toggle('hidden', !fixed);
         form.querySelector('[data-web-hint]').textContent = fixed
             ? t('models_web_fixed_hint')
             : t(capability === 'fetch' ? 'models_web_fetch_auto_hint' : 'models_web_search_auto_hint');
-        submit.disabled = fixed && !provider.value;
+        submit.disabled = fixed && !getDropdownValue(provider);
     };
-    strategy.addEventListener('change', updateStrategy);
+    initDropdown(strategy, strategyOptions, cap.strategy, updateStrategy);
+    initDropdown(provider, configured.map(p => ({ value: p.id, label: localizedLabel(p.label) })),
+        cap.fixed_provider || cap.current_provider, updateStrategy, configured.length ? undefined : { placeholder: t('models_pending_config') });
     updateStrategy();
     form.addEventListener('submit', async event => {
         event.preventDefault();
         submit.disabled = true;
         status.textContent = '';
         try {
-            await writeWebProvider({ action: 'set_capability', capability, strategy: strategy.value, provider: provider.value });
+            await writeWebProvider({
+                action: 'set_capability', capability, strategy: getDropdownValue(strategy), provider: getDropdownValue(provider),
+            });
             await loadModelsView({ preserveScroll: true });
         } catch (error) {
             status.textContent = error.message;
@@ -738,18 +752,18 @@ function openWebAccountEditor(capability, catalog, account) {
     const overlay = document.createElement('div');
     const clearLegacy = capability === 'search' && account && !account.custom_account
         && (account.needs_dedicated_key || account.needs_url);
-    overlay.className = 'fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm';
+    overlay.className = 'fixed inset-0 z-50 flex flex-col items-center overflow-y-auto p-4 bg-black/40 backdrop-blur-sm';
     overlay.innerHTML = `
         <form role="dialog" aria-modal="true" aria-labelledby="web-account-title"
-              class="bg-panel rounded-xl border border-slate-200 dark:border-white/10 w-full max-w-md mx-4 p-6 shadow-xl flex flex-col max-h-[calc(100dvh-2rem)]">
+              class="bg-panel rounded-xl border border-slate-200 dark:border-white/10 w-full max-w-md my-auto shrink-0 p-6 shadow-xl">
             <h3 id="web-account-title" class="text-lg font-semibold mb-3">${escapeHtml(account ? localizedLabel(account.label) : t('models_web_add_account'))}</h3>
-            <div class="space-y-3 min-h-0 overflow-y-auto">
-                ${account ? '' : webField(t('models_provider'), webSelect('vendor', catalog.map(p => ({ value: p.id, label: localizedLabel(p.label) }))))}
+            <div class="space-y-3">
+                ${account ? '' : webDropdown('vendor', t('models_provider'))}
                 <div data-web-fields class="space-y-3"></div>
             </div>
             <p role="alert" data-web-error class="text-xs text-red-500 mt-2"></p>
             <div class="flex flex-wrap items-center justify-end gap-2 mt-3">
-                ${account && account.id !== 'direct' ? `<button type="button" data-web-toggle class="${webProviderButtonClass}">
+                ${account && account.id !== 'direct' && (account.configured || account.disabled) ? `<button type="button" data-web-toggle class="${webProviderButtonClass}">
                     ${t(account.disabled ? 'models_web_enable' : 'models_web_disable')}</button>` : ''}
                 ${account?.custom_account ? `<button type="button" data-web-delete class="${webProviderButtonClass} text-red-500">${t('models_web_delete')}</button>` : ''}
                 ${clearLegacy ? `<button type="button" data-web-clear class="${webProviderButtonClass} text-red-500">${t('models_clear_credential')}</button>` : ''}
@@ -762,10 +776,10 @@ function openWebAccountEditor(capability, catalog, account) {
     const host = form.querySelector('[data-web-fields]');
     const control = (name, value, type = 'text', extra = '') =>
         `<input name="${name}" type="${type}" value="${webProviderAttribute(value)}" class="${webProviderInputClass}" ${extra}>`;
-    const target = () => account || catalog.find(p => p.id === form.elements.vendor.value);
+    const vendor = form.querySelector('[data-web-dropdown="vendor"]');
+    const target = () => account || catalog.find(p => p.id === getDropdownValue(vendor));
     const renderFields = () => {
         const p = target();
-        const defaultChoice = { value: '', label: t('models_web_default') };
         const helpKey = `models_search_${p.vendor}_desc`;
         const help = capability === 'search' && p.needs_key && t(helpKey) !== helpKey ? t(helpKey) : '';
         const keyRequired = !p.api_key_masked && !p.allows_anonymous;
@@ -784,28 +798,28 @@ function openWebAccountEditor(capability, catalog, account) {
             ${(p.fields || []).map(field => {
                 const name = `option_${field.key}`;
                 const stored = p.options?.[field.key];
-                let input;
+                const label = localizedLabel(field.label);
                 if (field.type === 'select' || field.type === 'boolean') {
-                    const choices = field.type === 'boolean'
-                        ? [{ value: 'true', label: t('models_web_enable') }, { value: 'false', label: t('models_web_disable') }]
-                        : field.choices.map(value => ({ value, label: value }));
-                    input = webSelect(name, [defaultChoice, ...choices]);
-                } else {
-                    const value = Array.isArray(stored) ? stored.join(', ') : String(stored ?? '');
-                    input = field.type === 'integer'
-                        ? control(name, value, 'number', `min="${field.min}" max="${field.max}" step="1"`)
-                        : control(name, value, 'text', field.type === 'list' ? 'placeholder="example.com, example.org"' : '');
+                    return webDropdown(name, label);
                 }
-                return webField(localizedLabel(field.label), input);
+                const value = Array.isArray(stored) ? stored.join(', ') : String(stored ?? '');
+                const input = field.type === 'integer'
+                    ? control(name, value, 'number', `min="${field.min}" max="${field.max}" step="1"`)
+                    : control(name, value, 'text', field.type === 'list' ? 'placeholder="example.com, example.org"' : '');
+                return webField(label, input);
             }).join('')}`;
         for (const field of p.fields || []) {
-            if (field.type === 'select' || field.type === 'boolean') {
-                form.elements[`option_${field.key}`].value = String(p.options?.[field.key] ?? '');
-            }
+            const dropdown = host.querySelector(`[data-web-dropdown="option_${field.key}"]`);
+            if (!dropdown) continue;
+            const choices = field.type === 'boolean'
+                ? [{ value: 'true', label: t('models_web_enable') }, { value: 'false', label: t('models_web_disable') }]
+                : field.choices.map(value => ({ value, label: localizedLabel(field.choice_labels?.[value]) || value }));
+            const empty = { value: '', label: localizedLabel(field.choice_labels?.['']) || t('models_web_default') };
+            initDropdown(dropdown, [empty, ...choices], String(p.options?.[field.key] ?? ''));
         }
         error.textContent = '';
     };
-    form.elements.vendor?.addEventListener('change', renderFields);
+    if (vendor) initDropdown(vendor, catalog.map(p => ({ value: p.id, label: localizedLabel(p.label) })), catalog[0].id, renderFields);
     renderFields();
 
     let busy = false;
@@ -849,7 +863,10 @@ function openWebAccountEditor(capability, catalog, account) {
         const url = values.url?.value.trim();
         const options = {};
         for (const field of p.fields || []) {
-            const raw = values[`option_${field.key}`].value.trim();
+            const name = `option_${field.key}`;
+            const raw = (field.type === 'select' || field.type === 'boolean'
+                ? getDropdownValue(host.querySelector(`[data-web-dropdown="${name}"]`))
+                : values[name].value).trim();
             if (!raw) continue;
             if (field.type === 'boolean') options[field.key] = raw === 'true';
             else if (field.type === 'integer') options[field.key] = Number(raw);
@@ -865,7 +882,7 @@ function openWebAccountEditor(capability, catalog, account) {
         });
     });
     document.body.appendChild(overlay);
-    (form.elements.vendor || form.elements.display_name).focus();
+    (vendor || form.elements.display_name).focus();
 }
 
 function renderCapabilityBody(def, cap, body) {

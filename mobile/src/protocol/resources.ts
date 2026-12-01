@@ -568,6 +568,7 @@ export interface WebProviderField {
   label: SearchProviderMeta['label'];
   type: 'text' | 'list' | 'select' | 'boolean' | 'integer';
   choices?: string[];
+  choice_labels?: Record<string, SearchProviderMeta['label']>;
 }
 export type WebProviderTemplate = Omit<SearchProviderMeta, 'configured' | 'needs_dedicated_key'>;
 export type WebCapability = 'search' | 'fetch';

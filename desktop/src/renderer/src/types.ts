@@ -812,6 +812,7 @@ export interface WebProviderField {
   label: LocalizedLabel
   type: 'text' | 'list' | 'select' | 'boolean' | 'integer'
   choices?: string[]
+  choice_labels?: Record<string, LocalizedLabel>
   min?: number
   max?: number
 }
