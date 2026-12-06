@@ -15,10 +15,12 @@ Supports:
   (https://docs.olostep.com/features/scrapes)
 - SerpApi backend (opt-in via tools.web_fetch.provider="serpapi"):
   returns one page as Markdown through https://serpapi.com/extract-api
+- Tavily backend: extracts a page as Markdown or plain text through the Extract API
 """
 
 import json
 import os
+from copy import copy
 import re
 import uuid
 from html.parser import HTMLParser
@@ -28,7 +30,7 @@ from urllib.parse import urlparse, unquote, urljoin
 import requests
 
 from agent.tools.base_tool import BaseTool, ToolResult
-from agent.tools.utils import serpapi
+from agent.tools.utils import serpapi, web_providers as providers
 from agent.tools.utils.truncate import DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncate_head, format_size
 from agent.tools.utils.url_safety import validate_url_safe, safe_get, _ssrf_protection_enabled
 from common.log import logger
@@ -136,30 +138,42 @@ def _conf_str(value, default: str = "") -> str:
     return (value.strip() if isinstance(value, str) else "") or default
 
 
+def legacy_fetch_key(config, provider):
+    override = providers.string(providers.provider_defaults(providers.config_block(config, "web_fetch"), provider).get("api_key"))
+    if override:
+        return override
+    if provider == "deepseek":
+        value = config.get("deepseek_api_key")
+    else:
+        value = providers.config_block(config, "web_search").get(f"{provider}_api_key")
+    return providers.string(value) or os.environ.get(f"{provider.upper()}_API_KEY", "").strip()
+
+
 def _fetch_provider() -> str:
-    """The fetch backend: "direct" (default, fetch and parse locally),
-    or an explicitly selected Markdown provider: DeepSeek, Olostep, Tavily or SerpApi.
-    Unknown values fail loudly so a typo never silently changes backends."""
-    provider = _conf_str(_tools_web_fetch_conf().get("provider"), "direct").lower()
-    if provider not in ("direct", "deepseek", "olostep", "tavily", "serpapi"):
-        raise ValueError(
-            f"Unknown tools.web_fetch.provider {provider!r}; expected 'direct', 'deepseek', 'olostep', 'tavily' or 'serpapi'"
-        )
-    return provider
+    block = _tools_web_fetch_conf()
+    provider = _conf_str(block.get("provider"), "direct").lower()
+    accounts = providers.accounts(block, providers.FETCH_PROVIDERS)
+    disabled = providers.provider_list(block.get("disabled_providers"))
+    if block.get("strategy") == "auto":
+        for vendor in providers.FETCH_PROVIDERS[1:]:
+            if vendor not in disabled and legacy_fetch_key(conf(), vendor):
+                return vendor
+            for account_id, account in accounts.items():
+                if account["provider"] == vendor and account_id not in disabled and providers.string(account.get("api_key")):
+                    return account_id
+        return "direct"
+    if provider not in providers.FETCH_PROVIDERS and provider not in accounts:
+        expected = ", ".join(providers.FETCH_PROVIDERS)
+        raise ValueError(f"Unknown tools.web_fetch.provider {provider!r}; expected {expected} or a configured account ID.")
+    return "direct" if provider in disabled else provider
 
 
 def _deepseek_api_key() -> str:
-    """The DeepSeek model key, which the Fetch API also accepts."""
-    key = _conf_str(conf().get("deepseek_api_key"), "")
-    return key or os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    return legacy_fetch_key(conf(), "deepseek")
 
 
 def _olostep_api_key() -> str:
-    """The Olostep key of the web_search provider, which the Scrape API also accepts."""
-    tools_cfg = conf().get("tools") or {}
-    block = tools_cfg.get("web_search") or {} if isinstance(tools_cfg, dict) else {}
-    key = _conf_str(block.get("olostep_api_key") if isinstance(block, dict) else "", "")
-    return key or os.environ.get("OLOSTEP_API_KEY", "").strip()
+    return legacy_fetch_key(conf(), "olostep")
 
 
 def _extract_charset_from_content_type(content_type: str) -> Optional[str]:
@@ -327,9 +341,21 @@ class WebFetch(BaseTool):
         "required": ["url"]
     }
 
+    _account = None
+
     def __init__(self, config: dict = None):
         self.config = config or {}
         self.cwd = self.config.get("cwd", os.getcwd())
+
+    def _options(self, provider):
+        block = _tools_web_fetch_conf()
+        record = self._account if self._account is not None else providers.provider_defaults(block, provider)
+        return providers.settings_options("web_fetch", block, provider, record, legacy=self._account is None)
+
+    def _api_key(self, fallback):
+        if self._account is not None:
+            return providers.string(self._account.get("api_key"))
+        return fallback()
 
     def execute(self, args: Dict[str, Any]) -> ToolResult:
         # `{"url": null}` has the key present, so the dict default never
@@ -358,83 +384,22 @@ class WebFetch(BaseTool):
         if _is_document_url(url):
             return self._fetch_document(url)
 
+        account = providers.accounts(_tools_web_fetch_conf(), providers.FETCH_PROVIDERS).get(provider)
+        call = self
+        if account is not None:
+            call = copy(self)
+            call._account = account
+            provider = account["provider"]
+
         if provider == "deepseek":
-            return self._fetch_deepseek(url)
-        if provider == "tavily":
-            return self._fetch_tavily(url)
-
+            return call._fetch_deepseek(url)
         if provider == "olostep":
-            return self._fetch_olostep(url)
-
+            return call._fetch_olostep(url)
         if provider == "serpapi":
-            return self._fetch_serpapi(url)
-
+            return call._fetch_serpapi(url)
+        if provider == "tavily":
+            return call._fetch_tavily(url)
         return self._fetch_webpage(url)
-
-    # ---- Tavily Extract backend ----
-
-    def _fetch_tavily(self, url: str) -> ToolResult:
-        """Extract a page with Tavily; never silently switch providers on failure."""
-        # Tavily follows redirects on its own servers. We cannot enforce our
-        # per-hop guard or guest allowlist there, so fail closed under that policy.
-        if _ssrf_protection_enabled():
-            return ToolResult.fail("Error: Tavily Extract cannot enforce URL redirect security; "
-                                   "use the direct web_fetch provider when SSRF protection is enabled.")
-        from agent.tools.web_search.web_search import _get_api_key
-        key = _get_api_key("tavily")
-        if not key:
-            return ToolResult.fail("Error: Tavily Extract requires tools.web_search.tavily_api_key "
-                                   "or TAVILY_API_KEY.")
-        response = None
-        try:
-            response = requests.post(
-                "https://api.tavily.com/extract",
-                headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
-                json={"urls": [url], "extract_depth": "advanced", "format": "markdown"},
-                timeout=(10, 40), stream=True, allow_redirects=False,
-            )
-            status = response.status_code
-            if status == 401:
-                return ToolResult.fail("Error: Invalid Tavily API key.")
-            if status in (402, 432, 433):
-                return ToolResult.fail("Error: Tavily API quota or usage limit reached.")
-            if status == 429:
-                return ToolResult.fail("Error: Tavily API rate limit reached.")
-            if status != 200:
-                return ToolResult.fail(f"Error: Tavily Extract API returned HTTP {status}.")
-            if _parse_content_length(response) > MAX_FILE_SIZE:
-                return ToolResult.fail("Error: Tavily Extract response too large.")
-            body = read_response(response, MAX_FILE_SIZE, max_seconds=PAGE_READ_SECONDS)
-            try:
-                data = json.loads(body)
-            except (ValueError, UnicodeDecodeError):
-                return ToolResult.fail("Error: Tavily Extract returned invalid JSON.")
-            if not isinstance(data, dict) or not isinstance(data.get("results"), list):
-                return ToolResult.fail("Error: Tavily Extract returned an invalid response.")
-            results = data["results"]
-            if not results:
-                failed = data.get("failed_results")
-                reason = failed[0].get("error") if isinstance(failed, list) and failed and isinstance(failed[0], dict) else None
-                reason = reason.replace(key, "[redacted]")[:300] if isinstance(reason, str) else "no content returned"
-                return ToolResult.fail(f"Error: Tavily Extract failed: {reason}")
-            item = results[0]
-            if not isinstance(item, dict) or not isinstance(item.get("raw_content"), str):
-                return ToolResult.fail("Error: Tavily Extract returned invalid content.")
-            content = item["raw_content"]
-            if not content.strip():
-                return ToolResult.fail("Error: Tavily Extract returned no content.")
-            title = item.get("title")
-            title = title.strip() if isinstance(title, str) and title.strip() else "Untitled"
-            return ToolResult.success(f"Title: {title}\n\nContent:\n{content}")
-        except MediaTooLargeError:
-            return ToolResult.fail("Error: Tavily Extract response too large.")
-        except requests.Timeout:
-            return ToolResult.fail("Error: Tavily Extract request timed out.")
-        except requests.RequestException:
-            return ToolResult.fail("Error: Failed to connect to or read Tavily Extract API.")
-        finally:
-            if response is not None:
-                response.close()
 
     # ---- DeepSeek Fetch backend ----
 
@@ -444,7 +409,7 @@ class WebFetch(BaseTool):
         Useful for pages the direct backend cannot render (JS-heavy sites);
         billed per successful request, so it stays opt-in.
         """
-        api_key = _deepseek_api_key()
+        api_key = self._api_key(_deepseek_api_key)
         if not api_key:
             return ToolResult.fail(
                 "Error: tools.web_fetch.provider is 'deepseek' but no DeepSeek API key is configured. "
@@ -452,7 +417,12 @@ class WebFetch(BaseTool):
             )
 
         from agent.tools.web_search.web_search import deepseek_tools_url
-        endpoint = deepseek_tools_url(conf().get("deepseek_api_base"), "fetch")
+        if self._account is not None:
+            api_base = self._account.get("api_base")
+        else:
+            api_base = (providers.provider_defaults(_tools_web_fetch_conf(), "deepseek").get("api_base")
+                        or conf().get("deepseek_api_base"))
+        endpoint = deepseek_tools_url(api_base, "fetch")
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -502,7 +472,7 @@ class WebFetch(BaseTool):
         Olostep renders the page in a browser, so it also reads JS-heavy
         sites the direct backend cannot; billed per scrape, so it stays opt-in.
         """
-        api_key = _olostep_api_key()
+        api_key = self._api_key(_olostep_api_key)
         if not api_key:
             return ToolResult.fail(
                 "Error: tools.web_fetch.provider is 'olostep' but no Olostep API key is configured. "
@@ -514,7 +484,9 @@ class WebFetch(BaseTool):
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
-        payload = {"url_to_scrape": url, "formats": ["markdown"]}
+        options = self._options("olostep")
+        content_format = options.pop("format", "markdown")
+        payload = {"url_to_scrape": url, "formats": [content_format], **options}
         logger.debug(f"[WebFetch] olostep: url='{url}'")
         try:
             resp = requests.post(endpoint, headers=headers, json=payload, timeout=OLOSTEP_TIMEOUT)
@@ -542,15 +514,20 @@ class WebFetch(BaseTool):
 
         result = (resp.json() or {}).get("result") or {}
         title = (result.get("page_metadata") or {}).get("title") or "Untitled"
-        content = result.get("markdown_content") or ""
+        content = result.get(f"{content_format}_content") or ""
         if not content.strip():
             return ToolResult.fail(f"Error: Olostep returned no content for URL: {url}")
         return ToolResult.success(f"Title: {title}\n\nContent:\n{content}")
 
     def _fetch_serpapi(self, url: str) -> ToolResult:
-        key = serpapi.api_key(conf())
+        key = self._api_key(lambda: legacy_fetch_key(conf(), "serpapi"))
+        params = {"engine": "extract", "url": url}
+        options = self._options("serpapi")
+        if "no_cache" in options:
+            params["no_cache"] = str(options.pop("no_cache")).lower()
+        params.update(options)
         try:
-            data = serpapi.request_json({"engine": "extract", "url": url}, key,
+            data = serpapi.request_json(params, key,
                                         connect_timeout=DEFAULT_TIMEOUT, read_timeout=SERPAPI_EXTRACT_READ_TIMEOUT,
                                         max_bytes=MAX_FILE_SIZE, read_seconds=PAGE_READ_SECONDS)
         except serpapi.SerpApiError as e:
@@ -569,7 +546,48 @@ class WebFetch(BaseTool):
                 validate_url_safe(final_url)
             except ValueError:
                 return ToolResult.fail("Error: SerpApi Extract final URL blocked by URL safety checks.")
-        title = serpapi.text(info.get("title"), key)
+        return self._page_result(serpapi.text(info.get("title"), key), content)
+
+    def _fetch_tavily(self, url: str) -> ToolResult:
+        if _ssrf_protection_enabled():
+            return ToolResult.fail("Error: Tavily Extract cannot enforce URL redirect security; use direct fetch when SSRF protection is enabled.")
+        key = self._api_key(lambda: legacy_fetch_key(conf(), "tavily"))
+        if not key:
+            return ToolResult.fail("Error: Configure a Tavily API key for web fetch.")
+        options = self._options("tavily")
+        timeout = options.get("timeout", 30 if options.get("extract_depth") == "advanced" else 10) + 5
+        try:
+            with requests.post(
+                "https://api.tavily.com/extract",
+                headers={"Authorization": f"Bearer {key}"},
+                json={"urls": [url], **options},
+                timeout=(5, timeout), stream=True, allow_redirects=False,
+            ) as response:
+                if response.status_code != 200:
+                    return ToolResult.fail(f"Error: Tavily Extract returned HTTP {response.status_code}.")
+                data = json.loads(read_response(response, MAX_FILE_SIZE, max_seconds=timeout))
+        except (requests.RequestException, ValueError, RecursionError):
+            return ToolResult.fail("Error: Tavily Extract request failed or returned invalid content.")
+
+        results = providers.as_dict(data).get("results")
+        for item in results if isinstance(results, list) else ():
+            if not isinstance(item, dict):
+                continue
+            final_url = item.get("url")
+            if final_url and final_url != url:
+                if not isinstance(final_url, str):
+                    continue
+                try:
+                    validate_url_safe(final_url)
+                except ValueError:
+                    continue
+            content = serpapi.text(item.get("raw_content"), key)
+            if content.strip():
+                return self._page_result(serpapi.text(item.get("title"), key), content)
+        return ToolResult.fail(f"Error: Tavily Extract returned no usable content for URL: {url}")
+
+    @staticmethod
+    def _page_result(title: str, content: str) -> ToolResult:
         output = f"Title: {title.strip() or 'Untitled'}\n\nContent:\n{content}"
         try:
             encoded = output.encode("utf-8")
