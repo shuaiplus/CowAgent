@@ -549,57 +549,66 @@ class WebFetch(BaseTool):
         return self._page_result(serpapi.text(info.get("title"), key), content)
 
     def _fetch_tavily(self, url: str) -> ToolResult:
+        """Extract a page with Tavily; never silently switch providers on failure."""
+        # Tavily follows redirects on its own servers. We cannot enforce our
+        # per-hop guard or guest allowlist there, so fail closed under that policy.
         if _ssrf_protection_enabled():
-            return ToolResult.fail("Error: Tavily Extract cannot enforce URL redirect security; use direct fetch when SSRF protection is enabled.")
+            return ToolResult.fail("Error: Tavily Extract cannot enforce URL redirect security; "
+                                   "use the direct web_fetch provider when SSRF protection is enabled.")
         key = self._api_key(lambda: legacy_fetch_key(conf(), "tavily"))
         if not key:
-            return ToolResult.fail("Error: Configure a Tavily API key for web fetch.")
-        options = self._options("tavily")
-        timeout = options.get("timeout", 30 if options.get("extract_depth") == "advanced" else 10) + 5
+            return ToolResult.fail("Error: Tavily Extract requires tools.web_search.tavily_api_key "
+                                   "or TAVILY_API_KEY.")
+        response = None
         try:
-            with requests.post(
+            response = requests.post(
                 "https://api.tavily.com/extract",
-                headers={"Authorization": f"Bearer {key}"},
-                json={"urls": [url], **options},
-                timeout=(5, timeout), stream=True, allow_redirects=False,
-            ) as response:
-                if response.status_code != 200:
-                    return ToolResult.fail(f"Error: Tavily Extract returned HTTP {response.status_code}.")
-                data = json.loads(read_response(response, MAX_FILE_SIZE, max_seconds=timeout))
-        except (requests.RequestException, ValueError, RecursionError):
-            return ToolResult.fail("Error: Tavily Extract request failed or returned invalid content.")
-
-        results = providers.as_dict(data).get("results")
-        for item in results if isinstance(results, list) else ():
-            if not isinstance(item, dict):
-                continue
-            final_url = item.get("url")
-            if final_url and final_url != url:
-                if not isinstance(final_url, str):
-                    continue
-                try:
-                    validate_url_safe(final_url)
-                except ValueError:
-                    continue
-            content = serpapi.text(item.get("raw_content"), key)
-            if content.strip():
-                return self._page_result(serpapi.text(item.get("title"), key), content)
-        return ToolResult.fail(f"Error: Tavily Extract returned no usable content for URL: {url}")
-
-    @staticmethod
-    def _page_result(title: str, content: str) -> ToolResult:
-        output = f"Title: {title.strip() or 'Untitled'}\n\nContent:\n{content}"
-        try:
-            encoded = output.encode("utf-8")
-        except UnicodeEncodeError:
-            return ToolResult.fail("Error: Invalid Unicode in SerpApi Extract response.")
-        if len(encoded) > DEFAULT_MAX_BYTES or output.count("\n") >= DEFAULT_MAX_LINES:
-            marker = "\n[Content truncated]"
-            # Markdown paragraphs can be a single long line. Keep a valid UTF-8
-            # prefix of it rather than discarding the entire paragraph.
-            prefix = encoded[:DEFAULT_MAX_BYTES - len(marker)].decode("utf-8", errors="ignore")
-            output = "\n".join(prefix.split("\n", DEFAULT_MAX_LINES - 1)[:DEFAULT_MAX_LINES - 1]) + marker
-        return ToolResult.success(output)
+                headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
+                json={"urls": [url], "extract_depth": "advanced", "format": "markdown", **self._options("tavily")},
+                timeout=(10, 40), stream=True, allow_redirects=False,
+            )
+            status = response.status_code
+            if status == 401:
+                return ToolResult.fail("Error: Invalid Tavily API key.")
+            if status in (402, 432, 433):
+                return ToolResult.fail("Error: Tavily API quota or usage limit reached.")
+            if status == 429:
+                return ToolResult.fail("Error: Tavily API rate limit reached.")
+            if status != 200:
+                return ToolResult.fail(f"Error: Tavily Extract API returned HTTP {status}.")
+            if _parse_content_length(response) > MAX_FILE_SIZE:
+                return ToolResult.fail("Error: Tavily Extract response too large.")
+            body = read_response(response, MAX_FILE_SIZE, max_seconds=PAGE_READ_SECONDS)
+            try:
+                data = json.loads(body)
+            except (ValueError, UnicodeDecodeError):
+                return ToolResult.fail("Error: Tavily Extract returned invalid JSON.")
+            if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+                return ToolResult.fail("Error: Tavily Extract returned an invalid response.")
+            results = data["results"]
+            if not results:
+                failed = data.get("failed_results")
+                reason = failed[0].get("error") if isinstance(failed, list) and failed and isinstance(failed[0], dict) else None
+                reason = reason.replace(key, "[redacted]")[:300] if isinstance(reason, str) else "no content returned"
+                return ToolResult.fail(f"Error: Tavily Extract failed: {reason}")
+            item = results[0]
+            if not isinstance(item, dict) or not isinstance(item.get("raw_content"), str):
+                return ToolResult.fail("Error: Tavily Extract returned invalid content.")
+            content = item["raw_content"]
+            if not content.strip():
+                return ToolResult.fail("Error: Tavily Extract returned no content.")
+            title = item.get("title")
+            title = title.strip() if isinstance(title, str) and title.strip() else "Untitled"
+            return ToolResult.success(f"Title: {title}\n\nContent:\n{content}")
+        except MediaTooLargeError:
+            return ToolResult.fail("Error: Tavily Extract response too large.")
+        except requests.Timeout:
+            return ToolResult.fail("Error: Tavily Extract request timed out.")
+        except requests.RequestException:
+            return ToolResult.fail("Error: Failed to connect to or read Tavily Extract API.")
+        finally:
+            if response is not None:
+                response.close()
 
     # ---- Safe request helper ----
 
