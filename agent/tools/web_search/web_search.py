@@ -1239,11 +1239,16 @@ class WebSearch(BaseTool):
     def _search_tavily(self, query: str, count: int) -> ToolResult:
         api_key = self._api_key("tavily")
         url = "https://api.tavily.com/search"
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
         max_results = max(1, min(int(count or 10), 20))
         options = self._options("tavily")
         search_depth = options.get("search_depth", "basic")
 
         payload: Dict[str, Any] = {
+            "api_key": api_key,
             "query": query,
             "max_results": max_results,
             "search_depth": search_depth,
@@ -1251,25 +1256,17 @@ class WebSearch(BaseTool):
             **options,
         }
 
-        keys = [api_key]
-        secondary = os.environ.get("TAVILY_API_KEY_2", "").strip()
-        if not getattr(self, "_account", None) and secondary and secondary != api_key:
-            keys.append(secondary)
-        for index, key in enumerate(keys):
-            headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json", "Accept": "application/json"}
-            payload["api_key"] = key
-            resp = self._request(requests.post, url, headers=headers, json=payload, timeout=DEFAULT_TIMEOUT, allow_redirects=False)
-            if resp.status_code in (402, 432) and index + 1 < len(keys):
-                continue
-            if resp.status_code == 401:
-                return ToolResult.fail("Error: Invalid Tavily API key.")
-            if resp.status_code in (402, 432, 433):
-                return ToolResult.fail("Error: Tavily API quota exhausted. Check usage at https://tavily.com")
-            if resp.status_code == 429:
-                return ToolResult.fail("Error: Tavily API rate limit reached.")
-            if resp.status_code != 200:
-                return ToolResult.fail(f"Error: Tavily API returned HTTP {resp.status_code}: {serpapi.text(resp.text, key)[:200]}")
-            break
+        logger.debug(f"[WebSearch] tavily: query='{query}', max_results={max_results}, depth={search_depth}")
+        resp = self._request(requests.post, url, headers=headers, json=payload, timeout=DEFAULT_TIMEOUT, allow_redirects=False)
+
+        if resp.status_code == 401:
+            return ToolResult.fail("Error: Invalid Tavily API key.")
+        if resp.status_code in (402, 432, 433):
+            return ToolResult.fail("Error: Tavily API quota exhausted. Check usage at https://tavily.com")
+        if resp.status_code == 429:
+            return ToolResult.fail("Error: Tavily API rate limit reached.")
+        if resp.status_code != 200:
+            return ToolResult.fail(f"Error: Tavily API returned HTTP {resp.status_code}: {serpapi.text(resp.text, api_key)[:200]}")
 
         data = resp.json()
         items = data.get("results") or []

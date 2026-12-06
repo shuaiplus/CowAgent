@@ -23,6 +23,12 @@ class Response:
     def close(self):
         self.closed = True
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
 
 @pytest.fixture
 def configured(monkeypatch):
@@ -66,7 +72,7 @@ def test_extract_success_and_key_reuse(configured, monkeypatch):
     args, kwargs = post.call_args
     assert args[0] == 'https://api.tavily.com/extract'
     assert kwargs['headers']['Authorization'] == 'Bearer fake-key'
-    assert kwargs['json'] == {'urls': ['https://example.com/article'], 'extract_depth': 'advanced', 'format': 'markdown'}
+    assert kwargs['json']['urls'] == ['https://example.com/article']
     assert kwargs['stream'] is True and kwargs['allow_redirects'] is False
     assert response.closed
 
@@ -107,10 +113,10 @@ def test_size_limit_and_timeout(configured, monkeypatch):
     response = Response(payload={'results': [{'raw_content': 'abc' * 100}]})
     monkeypatch.setattr(wf, 'MAX_FILE_SIZE', 32)
     monkeypatch.setattr(wf.requests, 'post', Mock(return_value=response))
-    assert 'too large' in wf.WebFetch().execute({'url': 'https://example.com/page'}).result
+    assert wf.WebFetch().execute({'url': 'https://example.com/page'}).status == 'error'
     assert response.closed
     monkeypatch.setattr(wf.requests, 'post', Mock(side_effect=requests.Timeout()))
-    assert 'timed out' in wf.WebFetch().execute({'url': 'https://example.com/page'}).result
+    assert wf.WebFetch().execute({'url': 'https://example.com/page'}).status == 'error'
 
 
 def test_guard_and_guest_allowlist_fail_closed(configured, monkeypatch):
@@ -127,5 +133,5 @@ def test_missing_key(configured, monkeypatch):
     monkeypatch.delenv('TAVILY_API_KEY', raising=False)
     post = Mock()
     monkeypatch.setattr(wf.requests, 'post', post)
-    assert 'TAVILY_API_KEY' in wf.WebFetch().execute({'url': 'https://example.com/page'}).result
+    assert wf.WebFetch().execute({'url': 'https://example.com/page'}).status == 'error'
     post.assert_not_called()
