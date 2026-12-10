@@ -984,6 +984,49 @@ export interface ChannelInfo {
   instance_name?: string
   project_dir?: string
   session_namespace?: boolean
+  // Only the account's owner can message it (personal WeChat): no access settings.
+  personal?: boolean
+  // Who else gets answered: '' everyone, 'blocked' nobody, 'guest' with limits.
+  access_others?: '' | 'blocked' | 'guest'
+  /** An open channel (Telegram, Discord) nobody has been made the admin of yet. */
+  access_unclaimed?: boolean
+}
+
+/** Someone a channel or guest page has met, as the console lists them. */
+export interface Contact {
+  id: string
+  kind: 'user' | 'group'
+  channel_type: string
+  instance_id: string
+  /** The owner's alias when set, else the name the channel reported. */
+  name: string
+  avatar: string
+  alias: string
+  alias_avatar: string
+  channel_name: string
+  channel_avatar: string
+  role: string
+  personal?: boolean
+  messages: number
+  last_seen: number
+}
+
+/** Settings for guests on a channel restricted to "guests with limits". */
+export interface ChannelGuestSettings {
+  tools: string[]
+  /** Empty means no limit. */
+  daily_messages: number | null
+}
+
+/** One channel's access settings, as access_* actions return them. */
+export interface ChannelAccessView {
+  others: '' | 'blocked' | 'guest'
+  guest: ChannelGuestSettings
+  admins: Contact[]
+  /** People who have messaged the bot and are not admins. */
+  contacts: Contact[]
+  /** Proposed first admin (e.g. a Feishu app's owner), when there is none yet. */
+  suggested: { id: string; name: string; avatar?: string } | null
 }
 
 // The full /api/channels response. Legacy single-Agent installs only populate
@@ -1054,6 +1097,18 @@ export type AgentAction =
 export interface ToolInfo {
   name: string
   description: string
+}
+
+export interface BrowserSettings {
+  status: string
+  message?: string
+  runtime: 'local' | 'container'
+  max_tabs: number
+  /** Seconds; 0 never closes. */
+  idle_timeout: number
+  configured: { max_tabs: boolean; idle_timeout: boolean }
+  defaults: { max_tabs: number; idle_timeout: number }
+  limits: { max_tabs: number; idle_timeout: number }
 }
 
 export interface SkillInfo {
@@ -1323,6 +1378,9 @@ export interface TaskAction {
   // unchanged (e.g. DingTalk needs the sender staff id to reply).
   dingtalk_sender_staff_id?: string
   silent?: boolean
+  // Model an agent task runs on; empty runs on its Agent's own.
+  model?: string
+  provider?: string
 }
 
 export interface SchedulerTask {

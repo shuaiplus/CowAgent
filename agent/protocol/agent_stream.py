@@ -138,6 +138,25 @@ def _unreachable_message(error_str: str) -> str:
     )
 
 
+def format_tool_calls_for_log(tool_calls, tools) -> str:
+    """One log line for a turn's tool calls: long values cut short, credentials left out."""
+    rendered = []
+    for tc in tool_calls:
+        args = tc.get('arguments') or {}
+        if not isinstance(args, dict):
+            rendered.append(tc['name'])
+            continue
+        secret = getattr((tools or {}).get(tc['name']), "secret_params", ())
+        parts = []
+        for k, v in args.items():
+            v_str = "***" if k in secret else str(v)
+            if len(v_str) > 200:
+                v_str = v_str[:200] + f"...({len(v_str)} chars)"
+            parts.append(f"{k}={v_str}")
+        rendered.append(f"{tc['name']}({', '.join(parts)})" if parts else tc['name'])
+    return ', '.join(rendered)
+
+
 # Image references the channels append to the user query, e.g. "[图片: tmp/a.png]".
 _IMAGE_MARKER_RE = re.compile(r"\[(?:图片|Image):\s*([^\]]+)\]")
 _IMAGE_ATTACHED = (
@@ -198,6 +217,14 @@ def _is_message_format_error(error_str_lower: str) -> bool:
         _RE_HTTP_400.search(error_str_lower)
         or "invalid_request" in error_str_lower
         or "invalidparameter" in error_str_lower
+    )
+
+
+def output_limit_notice() -> str:
+    """Localized suffix for chat channels that render plain text."""
+    return "\n\n" + _t(
+        "[回复达到模型输出上限，内容不完整。]",
+        "[The reply reached the model's output limit and is incomplete.]",
     )
 
 
@@ -418,6 +445,9 @@ class AgentStreamExecutor:
     4. Repeat until no more tool calls
     """
 
+    # Set per run in __init__; the default covers executors built without it.
+    cancel_event = None
+
     def __init__(
             self,
             agent,  # Agent instance
@@ -431,6 +461,7 @@ class AgentStreamExecutor:
             cancel_event=None,
             steer_inbox=None,
             allow_empty_response: bool = False,
+            show_output_limit_notice: bool = False,
     ):
         """
         Initialize stream executor
@@ -454,6 +485,8 @@ class AgentStreamExecutor:
                 outcome and is returned as-is instead of being replaced with
                 fallback text. Set for runs with no human waiting on a reply
                 (scheduled tasks), where silence can be the intended result.
+            show_output_limit_notice: Add a notice to displayed chat replies
+                that were cut short by the model's output limit.
         """
         self.agent = agent
         self.model = model
@@ -466,6 +499,7 @@ class AgentStreamExecutor:
         self.cancel_event = cancel_event
         self.steer_inbox = steer_inbox
         self.allow_empty_response = allow_empty_response
+        self.show_output_limit_notice = show_output_limit_notice
 
         # Message history - use provided messages or create new list
         self.messages = messages if messages is not None else []
@@ -477,6 +511,10 @@ class AgentStreamExecutor:
         self._run_images: Optional[Dict[str, Dict[str, Any]]] = None
         self._run_images_disabled = False
         self._images_in_request = False
+        # Set when the run fails because the model could not be reached or was
+        # overloaded rather than because of what was sent: the run stays in the
+        # history so a follow-up can carry it on.
+        self.failed_transiently = False
         
         # Tool failure tracking for retry protection
         self.tool_failure_history = []  # List of (tool_name, args_hash, success) tuples
@@ -487,6 +525,10 @@ class AgentStreamExecutor:
         # Absolute paths already reported as artifacts, so a write-then-edit
         # sequence on the same file only surfaces one card in the UI.
         self._emitted_artifacts = set()
+
+        # Outbound calls the previous turn held for the user's answer; each may
+        # run once in this turn (see agent.security.outbound).
+        self._outbound_grants = set()
 
         # Provider usage summed over every model call of this run; StepWriter
         # stamps it on the stored answer.
@@ -1158,6 +1200,11 @@ class AgentStreamExecutor:
         self.messages.append(self.run_user_message)
         self._run_images = None
         self._run_images_disabled = False
+        try:
+            from agent.security import outbound
+            self._outbound_grants = outbound.take_refused(self.agent)
+        except Exception as e:
+            logger.warning(f"[Outbound] Could not read held calls: {e}")
 
         # Trim context ONCE before the agent loop starts, not during tool steps.
         # This ensures tool_use/tool_result chains created during the current run
@@ -1237,6 +1284,7 @@ class AgentStreamExecutor:
         cancelled = False
         # An answer on the last allowed turn also leaves turn == max_turns.
         finished_with_answer = False
+        self.output_truncated = False
         try:
             while turn < self.max_turns:
                 # Check at the very top of every turn so a cancel arriving
@@ -1352,6 +1400,9 @@ class AgentStreamExecutor:
                             })
                             continue
                         logger.debug(f"✅ Done (no tool calls, stop_reason={stop_reason or 'none'})")
+                        self.output_truncated = stop_reason in ("length", "max_tokens") and bool(
+                            assistant_msg and assistant_msg.strip()
+                        )
                         self._emit_event("turn_end", {
                             "turn": turn,
                             "has_tool_calls": False,
@@ -1360,25 +1411,7 @@ class AgentStreamExecutor:
                         finished_with_answer = True
                         break
 
-                # Log tool calls with arguments (truncate long values like base64)
-                tool_calls_str = []
-                for tc in tool_calls:
-                    args = tc.get('arguments') or {}
-                    if isinstance(args, dict):
-                        parts = []
-                        for k, v in args.items():
-                            v_str = str(v)
-                            if len(v_str) > 200:
-                                v_str = v_str[:200] + f"...({len(v_str)} chars)"
-                            parts.append(f"{k}={v_str}")
-                        args_str = ', '.join(parts)
-                        if args_str:
-                            tool_calls_str.append(f"{tc['name']}({args_str})")
-                        else:
-                            tool_calls_str.append(tc['name'])
-                    else:
-                        tool_calls_str.append(tc['name'])
-                logger.info(f"🔧 {', '.join(tool_calls_str)}")
+                logger.info(f"🔧 {format_tool_calls_for_log(tool_calls, self.tools)}")
 
                 # Execute tools
                 tool_results = []
@@ -1591,9 +1624,15 @@ class AgentStreamExecutor:
                 
                 # Call LLM one more time to get summary (without retry to avoid loops)
                 try:
-                    summary_response, summary_tools, _ = self._call_llm_stream(retry_on_empty=False)
+                    summary_response, summary_tools, summary_stop_reason = self._call_llm_stream(
+                        retry_on_empty=False
+                    )
                     if summary_response:
                         final_response = summary_response
+                        self.output_truncated = (
+                            not summary_tools and bool(summary_response.strip())
+                            and summary_stop_reason in ("length", "max_tokens")
+                        )
                         logger.info(f"💭 Summary: {summary_response[:150]}{'...' if len(summary_response) > 150 else ''}")
                     else:
                         # Fallback if model still doesn't respond
@@ -1618,6 +1657,11 @@ class AgentStreamExecutor:
                     # A hint injected by the last tool turn was consumed by this
                     # summary call; drop it before the run winds down.
                     self._drop_pending_loop_hint()
+
+            if self.show_output_limit_notice and self.output_truncated:
+                notice = output_limit_notice()
+                final_response = final_response.rstrip() + notice
+                self._emit_event("message_update", {"delta": notice})
 
         except AgentCancelledError:
             # User-initiated stop: wind down message history cleanly so the
@@ -1648,9 +1692,21 @@ class AgentStreamExecutor:
                 # Emit before agent_end so channels can mark UI as cancelled
                 self._emit_event("agent_cancelled", {"final_response": final_response})
             logger.info(f"[Agent] 🏁 Done ({turn} turns)" + (" [cancelled]" if cancelled else ""))
-            self._emit_event("agent_end", {"final_response": final_response, "cancelled": cancelled})
+            self._emit_event("agent_end", {
+                "final_response": final_response,
+                "cancelled": cancelled,
+                "output_truncated": self.output_truncated,
+            })
+            for tool in (self.tools or {}).values():
+                run_end = getattr(tool, "run_end", None)
+                if run_end is None:
+                    continue
+                try:
+                    run_end(final_response or "", cancelled)
+                except Exception as e:
+                    logger.warning(f"[Agent] {getattr(tool, 'name', tool)} run_end failed: {e}")
             from agent import plugin
-            plugin.turn_end(final_response=final_response, cancelled=cancelled)
+            plugin.turn_end(agent=self.agent, final_response=final_response, cancelled=cancelled)
 
         return final_response
 
@@ -2156,6 +2212,9 @@ class AgentStreamExecutor:
             raise
 
         except Exception as e:
+            # A run the user stopped winds down as cancelled rather than
+            # retrying, falling back or failing on whatever error came last.
+            self._check_cancelled()
             error_str = str(e)
             error_str_lower = error_str.lower()
 
@@ -2290,7 +2349,11 @@ class AgentStreamExecutor:
                 
                 logger.warning(f"⚠️ LLM API error (attempt {retry_count + 1}/{link_retries}): {e}")
                 logger.info(f"Retrying in {wait_time}s...")
-                time.sleep(wait_time)
+                if self.cancel_event is not None:
+                    self.cancel_event.wait(wait_time)
+                else:
+                    time.sleep(wait_time)
+                self._check_cancelled()
                 return self._call_llm_stream(
                     retry_on_empty=retry_on_empty, 
                     retry_count=retry_count + 1,
@@ -2320,6 +2383,8 @@ class AgentStreamExecutor:
                     _on_fallback=True,      # one attempt, then the next link
                     _exhausted=spent,
                 )
+
+            self.failed_transiently = is_retryable or is_unreachable or is_rate_limit
 
             # Every link is spent (or none was configured). Report the whole
             # chain rather than the last error: naming only the final link
@@ -2454,6 +2519,27 @@ class AgentStreamExecutor:
                 _on_fallback=_on_fallback,
                 _exhausted=_exhausted,
             )
+
+        # Still empty with no finish reason: the stream broke off rather than
+        # the model choosing to stop, so the next link in the chain gets a try.
+        if not full_content and not tool_calls and stop_reason is None:
+            steer_inbox = getattr(self, "steer_inbox", None)
+            if not (steer_inbox is not None and steer_inbox.has_pending()):
+                reason = "empty response"
+                model_label = getattr(self.model, "model", "") or "primary"
+                if self._switch_to_fallback(fallback_reason=reason):
+                    logger.warning(f"⚠️ {model_label} returned an empty response, trying the fallback model")
+                    self._emit_event("model_fallback", {
+                        "reason": reason,
+                        "model": getattr(self.model, "model", ""),
+                    })
+                    return self._call_llm_stream(
+                        retry_on_empty=False,
+                        retry_count=0,
+                        max_retries=max_retries,
+                        _on_fallback=True,
+                        _exhausted=[*(_exhausted or []), f"{model_label}: {reason}"],
+                    )
 
         # Filter full_content one more time (in case tags were split across chunks)
         full_content = self._filter_think_tags(full_content)
@@ -2662,6 +2748,31 @@ class AgentStreamExecutor:
             # failure limit that aborts the conversation.
             return result
 
+        # Plugins may refuse a call the kernel allowed, never allow one it refused.
+        from agent import plugin
+        refusal = plugin.before_tool(tool_name, arguments, agent=self.agent)
+        if refusal:
+            result = {"status": "error", "result": refusal, "execution_time": 0}
+            self._emit_event("tool_execution_start", {
+                "tool_call_id": tool_id,
+                "tool_name": tool_name,
+                "arguments": arguments,
+            })
+            self._emit_event("tool_execution_end", {"tool_call_id": tool_id, "tool_name": tool_name, **result})
+            return result
+
+        held = self._outbound_hold(tool_name, arguments)
+        if held:
+            result = {"status": "error", "result": held, "execution_time": 0}
+            self._emit_event("tool_execution_start", {
+                "tool_call_id": tool_id,
+                "tool_name": tool_name,
+                "arguments": arguments,
+            })
+            self._emit_event("tool_execution_end", {"tool_call_id": tool_id, "tool_name": tool_name, **result})
+            # Not a tool failure, for the same reason as a permission refusal.
+            return result
+
         # Check for consecutive failures (retry protection)
         should_stop, stop_reason, is_critical, repetition_block = self._check_consecutive_failures(tool_name, arguments)
         if should_stop:
@@ -2832,6 +2943,62 @@ class AgentStreamExecutor:
         except Exception as e:
             logger.warning(f"[Permission] Check skipped for {tool_name}: {e}")
             return None
+
+    def _outbound_hold(self, tool_name: str, arguments: Dict) -> Optional[str]:
+        """Why this call did not run, when it sends data out after the
+        conversation read external content and the user did not allow it;
+        None when it may run. See agent.security.outbound.
+
+        Never raises: a broken check lets the call through as before.
+        """
+        try:
+            from agent.security import outbound
+
+            if not outbound.enabled():
+                return None
+            tool = (self.tools or {}).get(tool_name)
+            bash_tool = (self.tools or {}).get("bash")
+            shell = getattr(bash_tool, "windows_shell", None) if getattr(bash_tool, "_IS_WIN", False) else None
+            if not outbound.sends_out(tool, tool_name, arguments, agent=self.agent, shell=shell):
+                return None
+            if not outbound.read_external(self.messages, self.tools):
+                return None
+            if tool_name in self._outbound_grants:
+                self._outbound_grants.discard(tool_name)
+                return None
+            if not self._can_show_confirm_card():
+                outbound.remember_refused(self.agent, tool_name)
+                logger.info(f"🔐 Outbound call {tool_name} held for the user's confirmation")
+                return outbound.ASK_MESSAGE
+
+            confirm_id = outbound.open_request()
+            self._emit_event("tool_confirm_request", {
+                "confirm_id": confirm_id,
+                "tool_name": tool_name,
+                "summary": redact_secrets(outbound.summary(tool_name, arguments)),
+            })
+            allowed = outbound.wait(confirm_id, self.cancel_event)
+            self._emit_event("tool_confirm_resolved", {"confirm_id": confirm_id, "allowed": allowed is True})
+            logger.info(f"🔐 Outbound call {tool_name} {'allowed' if allowed else 'not allowed'} by the user")
+            if allowed:
+                return None
+            return outbound.DECLINED_MESSAGE if allowed is False else outbound.UNANSWERED_MESSAGE
+        except Exception as e:
+            logger.warning(f"[Outbound] Check skipped for {tool_name}: {e}")
+            return None
+
+    def _can_show_confirm_card(self) -> bool:
+        """A person is watching this run in a client that renders confirm cards."""
+        context = getattr(self.agent, "_current_context", None)
+        if context is None or not self.on_event:
+            return False
+        try:
+            if not context.get("tool_confirm"):
+                return False
+            return not (context.get("is_task") or context.get("is_scheduled_task")
+                        or context.get("is_delegated_task"))
+        except Exception:
+            return False
 
     def _build_tool_not_found_message(self, tool_name: str) -> str:
         """Build a helpful error message when a tool is not found.

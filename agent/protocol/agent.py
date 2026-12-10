@@ -293,6 +293,14 @@ class Agent:
             pass
         bases = {self.workspace_dir} if self.workspace_dir else set()
         try:
+            from agent.registry import get_agent_registry
+
+            # A selected project can contain another Agent's workspace.
+            profiles = get_agent_registry().list(include_disabled=True)
+            bases.update(profile.workspace for profile in profiles if profile.workspace)
+        except Exception:
+            pass
+        try:
             from common.state_dir import shared_root
             from agent.workspace import project_store, session_prefs
             bases.add(str(shared_root()))
@@ -773,7 +781,8 @@ class Agent:
 
     def run_stream(self, user_message: str, on_event=None, clear_history: bool = False,
                    skill_filter=None, cancel_event=None, steer_inbox=None,
-                   allow_empty_response: bool = False, on_executor=None) -> str:
+                   allow_empty_response: bool = False, on_executor=None,
+                   show_output_limit_notice: bool = False) -> str:
         """
         Execute single agent task with streaming (based on tool-call)
 
@@ -803,6 +812,8 @@ class Agent:
                 (scheduled tasks), where sending nothing is a valid outcome.
             on_executor: Optional callback(executor), called once before the
                 run starts, for callers that follow its messages as it goes.
+            show_output_limit_notice: Add a notice to the displayed reply when
+                the model hits its output limit.
 
         Returns:
             Final response text
@@ -853,6 +864,7 @@ class Agent:
             cancel_event=cancel_event,
             steer_inbox=steer_inbox,
             allow_empty_response=allow_empty_response,
+            show_output_limit_notice=show_output_limit_notice,
         )
         if on_executor is not None:
             on_executor(executor)
@@ -868,6 +880,11 @@ class Agent:
                 with self.messages_lock:
                     self.messages.clear()
                     logger.info("[Agent] Cleared Agent message history after executor recovery")
+            elif executor.failed_transiently:
+                # The stored history already holds this run's query and steps;
+                # keep them here too, or a follow-up starts without them.
+                with self.messages_lock:
+                    self.messages = merge_run_history(base_messages, self.messages, executor.messages)
             raise
 
         # Sync executor's messages back to agent (thread-safe).

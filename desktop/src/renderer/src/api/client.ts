@@ -23,8 +23,19 @@ import type {
   TaskTargetRef,
 } from '../taskTypes'
 import type {
+  AssetCompare,
+  AssetFileDiff,
+  AssetsResult,
+  AssetsSync,
+  AssetVersion,
+  AssetVersionDetail,
+  SyncAction,
+} from '../assetsTypes'
+import type {
   ConfigData,
   ChannelInfo,
+  ChannelAccessView,
+  Contact,
   ChannelAction,
   SkillInfo,
   SkillInstallMeta,
@@ -70,6 +81,7 @@ import type {
   RosterSnapshot,
   MenuDoc,
   ArtifactListItem,
+  BrowserSettings,
 } from '../types'
 import { getLang, t } from '../i18n'
 
@@ -116,6 +128,9 @@ export interface PairedDevice {
   via?: 'pairing' | 'password'
   /** The web page it calls from, for a browser console on another address. */
   origin?: string
+  /** `sync`: another CowAgent that joined this one's asset sync and may do nothing else. */
+  scope?: '' | 'sync'
+  instance_id?: string
   last_ip?: string
   online?: boolean
 }
@@ -1056,6 +1071,62 @@ class ApiClient {
     return this.request(`/api/devices/${encodeURIComponent(id)}`, { method: 'DELETE' })
   }
 
+  // ---------------------------------------------------------
+  // Asset sync and change history
+  // ---------------------------------------------------------
+
+  // Assets belong to the device, not an Agent: an explicit empty agent_id
+  // keeps the active Agent off these requests.
+
+  async getAssetsStatus(): Promise<AssetsResult & { sync?: AssetsSync }> {
+    return this.request('/api/assets/status?agent_id=')
+  }
+
+  async assetsSync(body: SyncAction): Promise<AssetsResult & { sync?: AssetsSync }> {
+    return this.request('/api/assets/sync', { method: 'POST', body: JSON.stringify({ agent_id: '', ...body }) })
+  }
+
+  /** Newest first; with `path`, only the versions that changed that file. */
+  async getAssetsLog(limit: number, offset = 0, path = ''): Promise<AssetsResult & { versions?: AssetVersion[]; more?: boolean }> {
+    const qs = new URLSearchParams({ agent_id: '', limit: String(limit), offset: String(offset) })
+    if (path) qs.set('path', path)
+    return this.request(`/api/assets/log?${qs.toString()}`)
+  }
+
+  /** A version and the files it changed, without their diffs: one file's diff is fetched when opened. */
+  async getAssetsVersion(id: string): Promise<AssetsResult & { version?: AssetVersionDetail }> {
+    return this.request(`/api/assets/versions/${encodeURIComponent(id)}?agent_id=&diffs=0`)
+  }
+
+  async getAssetsFileDiff(id: string, path: string): Promise<AssetFileDiff> {
+    const qs = new URLSearchParams({ agent_id: '', path })
+    const data: AssetsResult & { file?: AssetFileDiff; version?: AssetVersionDetail } = await this.request(
+      `/api/assets/versions/${encodeURIComponent(id)}?${qs.toString()}`,
+    )
+    if (data.status !== 'success') throw new Error(data.message || 'request failed')
+    // A server from before per-file diffs answers with the whole version.
+    const file = data.file ?? data.version?.files.find((f) => f.path === path)
+    if (!file || !Array.isArray(file.lines)) throw new Error('No diff for this file')
+    return file as AssetFileDiff
+  }
+
+  async revertAssetsVersion(id: string): Promise<AssetsResult & { version?: string }> {
+    return this.request(`/api/assets/versions/${encodeURIComponent(id)}`, {
+      method: 'POST',
+      body: JSON.stringify({ agent_id: '', action: 'revert' }),
+    })
+  }
+
+  /** Puts `path` back as it was in `version`. */
+  async restoreAsset(path: string, version: string): Promise<AssetsResult & { version?: string }> {
+    return this.request('/api/assets/restore', { method: 'POST', body: JSON.stringify({ agent_id: '', path, version }) })
+  }
+
+  async compareAsset(path: string, blob: string): Promise<AssetsResult & { compare?: AssetCompare }> {
+    const qs = new URLSearchParams({ agent_id: '', path, blob })
+    return this.request(`/api/assets/compare?${qs.toString()}`)
+  }
+
   /** Guest pages belong to the instance, not an Agent, and their errors carry a reason code. */
   private async shareRequest<T>(path: string, method = 'GET', body?: unknown | FormData): Promise<T> {
     const isForm = body instanceof FormData
@@ -1083,10 +1154,6 @@ class ApiClient {
 
   listGuestShares(): Promise<GuestSharesOverview> {
     return this.shareRequest('')
-  }
-
-  setGuestSharesEnabled(enabled: boolean): Promise<{ feature: GuestFeature }> {
-    return this.shareRequest('', 'PUT', { enabled })
   }
 
   getGuestShare(slug: string): Promise<{ share: GuestShare }> {
@@ -1369,6 +1436,15 @@ class ApiClient {
   async getTools(): Promise<ToolInfo[]> {
     const data = await this.request<{ status: string; tools: ToolInfo[] }>('/api/tools')
     return data.tools
+  }
+
+  async getBrowserSettings(): Promise<BrowserSettings> {
+    return this.request('/api/tools/browser/settings')
+  }
+
+  /** `null` clears a value back to the deployment default. */
+  async saveBrowserSettings(updates: { max_tabs: number | null; idle_timeout: number | null }): Promise<BrowserSettings> {
+    return this.request('/api/tools/browser/settings', { method: 'POST', body: JSON.stringify(updates) })
   }
 
   // The global Skills page stays global (no agent scope), matching the web
@@ -1905,6 +1981,50 @@ class ApiClient {
     return this.request('/api/channels', {
       method: 'POST',
       body: JSON.stringify({ action: 'rename', channel, instance_id: instanceId, name }),
+    })
+  }
+
+  // Who may talk to one channel's bot. Every access_* action answers with the
+  // channel's refreshed access view; access_claim / access_claim_status answer
+  // with the claim code or its state instead.
+  async channelAccess<T = ChannelAccessView>(
+    action: 'access_get' | 'access_set_admin' | 'access_set_others' | 'access_claim' | 'access_claim_status',
+    channel: string,
+    instanceId: string,
+    extra: Record<string, unknown> = {}
+  ): Promise<T & { status: string; message?: string }> {
+    return this.request('/api/channels', {
+      method: 'POST',
+      body: JSON.stringify({ action, channel, instance_id: instanceId, ...extra }),
+    })
+  }
+
+  async listContacts(
+    source: string,
+    query: string
+  ): Promise<{ status: string; contacts?: Contact[]; sources?: string[]; profiles?: { slug: string; name: string }[]; message?: string }> {
+    return this.request('/api/channels', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'contacts_list', source, query }),
+    })
+  }
+
+  // An empty name or avatar clears that override.
+  async setContactAlias(
+    contact: Pick<Contact, 'instance_id' | 'id' | 'kind'>,
+    name: string,
+    avatar: string
+  ): Promise<{ status: string; contact?: Contact; message?: string }> {
+    return this.request('/api/channels', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'contacts_set_alias',
+        instance_id: contact.instance_id,
+        id: contact.id,
+        kind: contact.kind,
+        name,
+        avatar,
+      }),
     })
   }
 

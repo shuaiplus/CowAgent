@@ -36,7 +36,7 @@ from common.media_download import MAX_IMAGE_BYTES, MediaTooLargeError, read_resp
 from common.utils import expand_path
 from config import conf
 
-DEFAULT_MODEL = const.GPT_41_MINI
+DEFAULT_MODEL = const.GPT_54_MINI
 DEFAULT_TIMEOUT = 180
 MAX_TOKENS = 4000
 COMPRESS_THRESHOLD = 3 * 1_048_576  # 3 MB; base64 stays under the common 5 MB per-image limit
@@ -743,8 +743,9 @@ class Vision(BaseTool):
             return None
         api_key = (entry.get("api_key") or "").strip()
         api_base = (entry.get("api_base") or "").strip()
-        if not api_key or not api_base:
-            logger.warning(f"[Vision] custom provider '{provider_id}' missing api_key or api_base")
+        # api_key is optional: local endpoints (Ollama, LM Studio) need no auth.
+        if not api_base:
+            logger.warning(f"[Vision] custom provider '{provider_id}' missing api_base")
             return None
         model = preferred_model or entry.get("model") or ""
         if not model:
@@ -1030,11 +1031,12 @@ class Vision(BaseTool):
         from models.openai.openai_http_client import resolve_host_headers
         url = f"{provider.api_base}{endpoint}"
         headers = {
-            "Authorization": f"Bearer {provider.api_key}",
             "Content-Type": "application/json",
             **resolve_host_headers(url),
             **provider.extra_headers,
         }
+        if provider.api_key:
+            headers = {"Authorization": f"Bearer {provider.api_key}", **headers}
 
         resp = requests.post(
             url,

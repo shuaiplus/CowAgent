@@ -303,11 +303,10 @@ available_setting = {
     "web_session_expire_days": 30,  # Auth session expiry in days
     "web_file_serve_root": "~",  # Root dir the /api/file endpoint may serve; "/" allows the whole filesystem
     # Guest share: public chat pages (/share/<token>) backed by guest profiles in
-    # <workspace>/guests/. Off by default, and refused while web_password is
-    # empty, because the console on the same port would be open to visitors.
-    "guest_share": {
-        "enabled": False,
-    },
+    # <workspace>/guests/. Each page is switched on and off on its own, and all
+    # are refused while web_password is empty, because the console on the same
+    # port would be open to visitors.
+    "guest_share": {},
     "web_public_url": "",  # Address shown in API examples, share links and embed code; empty uses the page's own
     "device_name": "",  # Name other devices show for this one; empty uses the computer's name
     "websites_base_url": "",  # Public URL prefix a static server exposes the Agent's websites/ dir at; empty disables published links
@@ -727,16 +726,17 @@ def load_config():
     # upgrade, so normalize it into the current shape before anything reads it.
     _migrate_chat_fallback(config)
 
-    # Fresh desktop and mobile installs default to the stricter "workspace-write"; every
-    # other case keeps the template's "full-access". A packaged client only
-    # lacks config.json on its very first launch (config_path fell back to the
-    # bundled template) — once the user configures anything (e.g. a model) the
-    # console persists config.json, so an existing install always has it and is
-    # never silently tightened by an upgrade. Non-desktop (docker, source) is
-    # untouched. Placed before the env override so AGENT_PERMISSION_MODE still
-    # wins if explicitly set.
-    if is_app_bundled() and config_path != user_config_path:
-        config["agent_permission_mode"] = "workspace-write"
+    # The template's "workspace-write" reaches fresh installs only. A packaged
+    # client only lacks config.json on its very first launch (config_path fell
+    # back to the bundled template) — once the user configures anything (e.g. a
+    # model) the console persists config.json, so an existing install always has
+    # it and is never silently tightened by an upgrade. A source or docker
+    # deployment without config.json reads the template on every start (e.g.
+    # configured by environment variables alone), so it keeps the "full-access"
+    # it has always run with. Placed before the env override so
+    # AGENT_PERMISSION_MODE still wins if explicitly set.
+    if config_path != user_config_path:
+        config["agent_permission_mode"] = "workspace-write" if is_app_bundled() else "full-access"
 
     # override config with environment variables.
     # Some online deployment platforms (e.g. Railway) deploy project from github directly. So you shouldn't put your secrets like api key in a config file, instead use environment variables to override the default config.
